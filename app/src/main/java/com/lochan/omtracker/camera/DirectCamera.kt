@@ -97,7 +97,7 @@ class DirectCamera(
                     override fun onOpened(d: CameraDevice) {
                         if (closed) { d.close(); return }
                         device = d
-                        AppLog.i(TAG, "Lens $id open, stream ${size.width}x${size.height}")
+                        AppLog.i(TAG, "Lens $id open, stream ${size.width}x${size.height}, distortion correction modes ${if (Build.VERSION.SDK_INT >= 28) chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)?.joinToString() else "-"}")
                         startSession(null)
                     }
                     override fun onDisconnected(d: CameraDevice) { d.close(); device = null }
@@ -140,6 +140,9 @@ class DirectCamera(
         b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
         b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
         b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+        // Straighten the ultra-wide's bent edges (the phone's own app does this; it's off unless asked for).
+        if (Build.VERSION.SDK_INT >= 28 && chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)?.contains(CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY) == true)
+            b.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
         b.set(CaptureRequest.CONTROL_AF_MODE, if (recorder != null || !photo) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         if (Build.VERSION.SDK_INT >= 30) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
         options(b)

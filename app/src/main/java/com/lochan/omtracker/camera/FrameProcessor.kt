@@ -130,7 +130,16 @@ class FrameProcessor : SurfaceProcessor {
         val win = directWin ?: return
         if (directEs == EGL14.EGL_NO_SURFACE) directEs = e.createWindowSurface(win)
         e.makeCurrent(directEs)
-        GLES20.glViewport(0, 0, directW, directH)
+        // Fill the screen without stretching (like the main camera's preview): scale to cover, centre, crop.
+        val sz = inp.size
+        val uw = (if (uprightRotation % 180 == 90) sz.height else sz.width).toFloat()
+        val uh = (if (uprightRotation % 180 == 90) sz.width else sz.height).toFloat()
+        val k = maxOf(directW / uw, directH / uh)
+        val vw = (uw * k).toInt()
+        val vh = (uh * k).toInt()
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glViewport((directW - vw) / 2, (directH - vh) / 2, vw, vh)
         uprightProgram?.draw(inp.texture, texMatrix, TexMath.uprightToTexInput(uprightRotation, texMatrix), flipY = false)
         e.swap(directEs)
     }
