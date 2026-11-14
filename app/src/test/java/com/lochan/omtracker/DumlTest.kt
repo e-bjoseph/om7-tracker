@@ -74,7 +74,12 @@ class DumlTest {
         assertFalse(GimbalCmd.check(0x04, 0x4C, byteArrayOf(3, 0)).ok) // auto-calibrate on OM 4 SE
         assertFalse(GimbalCmd.check(0x04, 0x08, ByteArray(0)).ok) // calibration
         assertFalse(GimbalCmd.check(0x04, 0x11, ByteArray(0)).ok) // param save
-        assertFalse(GimbalCmd.check(0x00, 0x01, ByteArray(0)).ok) // other command sets
+        assertTrue(GimbalCmd.check(0x00, 0x01, ByteArray(0)).ok) // read-only version question
+        assertFalse(GimbalCmd.check(0x00, 0x01, ByteArray(1)).ok) // ...but only with no payload
+        assertFalse(GimbalCmd.check(0x00, 0x07, ByteArray(0)).ok) // enter loader
+        assertFalse(GimbalCmd.check(0x00, 0x0B, ByteArray(0)).ok) // reboot
+        assertFalse(GimbalCmd.check(0x04, 0x0D, ByteArray(2)).ok) // suspend
+        assertFalse(GimbalCmd.check(0x04, 0x39, ByteArray(0)).ok) // lock
     }
 
     @Test

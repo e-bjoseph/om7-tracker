@@ -5,9 +5,12 @@ import com.lochan.omtracker.control.CommandHistory
 import com.lochan.omtracker.core.AppLog
 import com.lochan.omtracker.core.AppSettings
 import com.lochan.omtracker.core.SettingsStore
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -19,6 +22,8 @@ import kotlin.math.abs
  * the highest-priority active one wins each tick. Commands carry a 0.2 s duration so the gimbal
  * stops on its own if the app stalls.
  */
+private const val ACK_NEEDED = 0x40
+
 class GimbalController(
     private val link: GimbalLink,
     private val settings: SettingsStore,
@@ -66,6 +71,12 @@ class GimbalController(
     @Volatile private var activeName: String? = null
     @Volatile private var lastYaw = 0f
     @Volatile private var lastPitch = 0f
+
+    // Replies to commands sent with "please acknowledge", by sequence number.
+    private val waiters = ConcurrentHashMap<Int, CompletableDeferred<DumlFrame>>()
+    // First sighting of each message type (incl. its flags byte), and how many replies of each we've logged.
+    private val seenKinds = ConcurrentHashMap.newKeySet<Long>()
+    private val replyCounts = ConcurrentHashMap<Long, Int>()
 
     // Movement summary for the log: one line per stretch of movement from one source.
     private var moveName: String? = null
@@ -161,13 +172,40 @@ class GimbalController(
             if (!c.ok) return c.reason
         }
         if (!link.isReady) return "Gimbal not connected"
-        val frame = synchronized(this) {
-            val s = seq
-            seq = (seq + 1) and 0xFFFF
-            Duml.build(cmdSet, cmdId, payload, seq = s, flags = flags)
-        }
-        if (checked) AppLog.d("Gimbal", "TX %02X/%02X [%s]".format(cmdSet, cmdId, payload.toHex()))
+        val frame = Duml.build(cmdSet, cmdId, payload, seq = nextSeq(), flags = flags)
+        if (checked) AppLog.d("Gimbal", "TX %02X/%02X flags %02X [%s]".format(cmdSet, cmdId, flags, payload.toHex()))
         return if (link.write(frame)) { tx.incrementAndGet(); null } else "Write failed"
+    }
+
+    private fun nextSeq(): Int = synchronized(this) {
+        val s = seq
+        seq = (seq + 1) and 0xFFFF
+        if (seq == 0) seq = 1
+        s
+    }
+
+    data class Reply(val error: String?, val frame: DumlFrame?)
+
+    /**
+     * Sends a (safe-listed) command with the "please acknowledge" flag and waits for the gimbal's reply.
+     * A reply proves the gimbal reads what we write; its first payload byte is usually a result code (0 = OK).
+     */
+    suspend fun request(cmdSet: Int, cmdId: Int, payload: ByteArray, timeoutMs: Long = 1500): Reply {
+        val c = GimbalCmd.check(cmdSet, cmdId, payload)
+        if (!c.ok) return Reply(c.reason, null)
+        if (!link.isReady) return Reply("Gimbal not connected", null)
+        val s = nextSeq()
+        val wait = CompletableDeferred<DumlFrame>()
+        waiters[s] = wait
+        AppLog.d("Gimbal", "TX %02X/%02X seq %d asking for a reply [%s]".format(cmdSet, cmdId, s, payload.toHex()))
+        if (!link.write(Duml.build(cmdSet, cmdId, payload, seq = s, flags = ACK_NEEDED))) {
+            waiters.remove(s)
+            return Reply("Write failed", null)
+        }
+        tx.incrementAndGet()
+        val got = withTimeoutOrNull(timeoutMs) { wait.await() }
+        waiters.remove(s)
+        return Reply(if (got == null) "No reply within $timeoutMs ms" else null, got)
     }
 
     /** Short timed move used by Gimbal Lab tests. Highest priority. */
@@ -204,10 +242,36 @@ class GimbalController(
         val list = synchronized(parser) { parser.feed(bytes) }
         for (f in list) {
             rx.incrementAndGet()
+            noteKind(f)
+            if ((f.flags and 0x80) != 0) {
+                waiters.remove(f.seq)?.complete(f)
+                logReply(f)
+            }
             monitor.onFrame(f)
             buttons.onFrame(f)
             frames.tryEmit(f)
             if (f.cmdSet == GimbalCmd.SET && f.cmdId == GimbalCmd.PUSH && f.sender == Duml.GIMBAL && f.payload.size >= 6) parseAttitude(f.payload)
+        }
+    }
+
+    private fun kindKey(f: DumlFrame) = f.key or (f.flags.toLong() shl 32)
+
+    /** Logs the first frame of every message type, with its flags (request / reply / push) and payload. */
+    private fun noteKind(f: DumlFrame) {
+        if (!seenKinds.add(kindKey(f))) return
+        AppLog.d(
+            "Gimbal",
+            "New message %02X→%02X %02X/%02X flags %02X seq %d, %d bytes [%s]".format(
+                f.sender, f.receiver, f.cmdSet, f.cmdId, f.flags, f.seq, f.payload.size, f.payload.take(64).toByteArray().toHex(),
+            ),
+        )
+    }
+
+    /** Replies from the gimbal: the first few of each kind in full, then every 100th. */
+    private fun logReply(f: DumlFrame) {
+        val n = replyCounts.merge(kindKey(f), 1, Int::plus) ?: 1
+        if (n <= 5 || n % 100 == 0) {
+            AppLog.i("Gimbal", "Reply %02X/%02X seq %d flags %02X (#%d) [%s]".format(f.cmdSet, f.cmdId, f.seq, f.flags, n, f.payload.take(64).toByteArray().toHex()))
         }
     }
 

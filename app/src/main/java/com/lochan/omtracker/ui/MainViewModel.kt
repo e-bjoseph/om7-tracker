@@ -84,6 +84,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val busyText: String? = null,
         val learn: LearnState? = null,
         val axisPrompt: String? = null,
+        /** Yes/no question after a Gimbal Lab diagnostic move; the answer goes into the log. */
+        val diagQuestion: String? = null,
         val crashed: Boolean = false,
     )
 
@@ -473,6 +475,62 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 AppLog.i("Lab", "Tilt motor moved %.1f° for raw pitch %.0f → sign %d".format(d, raw, s))
             }
         }
+    }
+
+    // ---------------------------------------------------------------- Gimbal Lab diagnostics
+
+    /** Test 1: does the gimbal read what we write? Asks its version (read-only) and for a reply to a stop command. */
+    fun diagHearing() {
+        if (!link.isReady) { toast("Connect the gimbal first"); return }
+        viewModelScope.launch {
+            val v = gimbal.request(GimbalCmd.GENERAL, GimbalCmd.VERSION, ByteArray(0))
+            val vText = v.frame?.let { "answered (${describeReply(it)})" } ?: (v.error ?: "no answer")
+            AppLog.i("Diag", "Version question: $vText")
+            val z = gimbal.request(GimbalCmd.SET, GimbalCmd.SPEED, GimbalCmd.speed(0f, 0f, 0f, 0.1f))
+            val zText = z.frame?.let { "answered (${describeReply(it)})" } ?: (z.error ?: "no answer")
+            AppLog.i("Diag", "Stop command with reply requested: $zText")
+            toast("Version question: $vText. Stop command: $zText.")
+        }
+    }
+
+    private fun describeReply(f: com.lochan.omtracker.gimbal.DumlFrame): String {
+        val p = f.payload
+        val code = p.firstOrNull()?.let { "%02X".format(it.toInt() and 0xFF) } ?: "-"
+        val text = String(p.drop(1).filter { it.toInt() in 32..126 }.toByteArray()).trim()
+        return "code $code, ${p.size} bytes" + if (text.length >= 3) ", \"${text.take(40)}\"" else ""
+    }
+
+    /**
+     * Test 2: one big pan move sent exactly the way the open-source project that moves an OM 7P does it —
+     * a single 1-second speed command at 60°/s, then a stop. No direction settings applied.
+     */
+    fun diagStrongPan(right: Boolean) {
+        if (!link.isReady) { toast("Connect the gimbal first"); return }
+        viewModelScope.launch {
+            val before = gimbal.attitude
+            val snap = monitor.snapshot()
+            val dps = if (right) 60f else -60f
+            AppLog.i("Diag", "Strong pan test: yaw %+.0f°/s, one 1 s command, stop after 0.8 s".format(dps))
+            val err = gimbal.send(GimbalCmd.SET, GimbalCmd.SPEED, GimbalCmd.speed(dps, 0f, 0f, 1.0f))
+            if (err != null) { toast(err); return@launch }
+            delay(800)
+            gimbal.send(GimbalCmd.SET, GimbalCmd.SPEED, GimbalCmd.speed(0f, 0f, 0f, 1.0f))
+            val settledAt = SystemClock.uptimeMillis() + 400
+            val deadline = settledAt + 2500
+            var after = gimbal.attitude
+            while (SystemClock.uptimeMillis() < deadline) {
+                after = gimbal.attitude
+                if (after != null && after.atMs >= settledAt) break
+                delay(100)
+            }
+            logNudgeResult(before, after, snap)
+            _ui.update { it.copy(diagQuestion = "Did the phone swing ${if (right) "right" else "left"} by a lot (about 45°)?") }
+        }
+    }
+
+    fun answerDiag(moved: Boolean) {
+        AppLog.i("Diag", "User says: ${_ui.value.diagQuestion} → ${if (moved) "YES, it moved" else "NO, it did not move"}")
+        _ui.update { it.copy(diagQuestion = null) }
     }
 
     @Volatile private var directionCheckRunning = false

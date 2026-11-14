@@ -37,7 +37,7 @@ class App : Application() {
         settings = SettingsStore(this)
         monitor = PacketMonitor()
         buttons = ButtonMapper(this)
-        link = GimbalLink(this)
+        link = GimbalLink(this) { settings.value.listenFff3 }
         gimbal = GimbalController(link, settings, monitor, buttons)
         AppLog.i("App", "Started ${BuildConfig.VERSION_NAME}")
     }

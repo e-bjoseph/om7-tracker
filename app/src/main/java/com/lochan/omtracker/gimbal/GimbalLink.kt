@@ -28,7 +28,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 /** Raw BLE link to the gimbal: scan, connect, subscribe to notifications, write frames to FFF5. */
 @SuppressLint("MissingPermission")
-class GimbalLink(private val context: Context) {
+class GimbalLink(private val context: Context, private val listenFff3: () -> Boolean = { false }) {
     enum class State { IDLE, SCANNING, CONNECTING, SETTING_UP, READY, DISCONNECTED, ERROR }
 
     data class Found(val address: String, val name: String, val rssi: Int, val hasGimbalService: Boolean, val likelyGimbal: Boolean)
@@ -39,6 +39,10 @@ class GimbalLink(private val context: Context) {
         val address: String? = null,
         val mtu: Int = 23,
         val message: String? = null,
+        /** Paired in the phone's Bluetooth settings (e.g. by DJI Mimo). */
+        val bonded: Boolean? = null,
+        /** Another app (probably DJI Mimo) was already connected to the gimbal when we connected. */
+        val sharedWithOtherApp: Boolean = false,
     )
 
     companion object {
@@ -46,6 +50,7 @@ class GimbalLink(private val context: Context) {
         val SERVICE: UUID = uuid16(0xFFF0)
         val NOTIFY: UUID = uuid16(0xFFF4)
         val WRITE: UUID = uuid16(0xFFF5)
+        val FFF3: UUID = uuid16(0xFFF3)
         val CCCD: UUID = uuid16(0x2902)
         fun uuid16(v: Int): UUID = UUID.fromString(String.format("%08X-0000-1000-8000-00805F9B34FB", v))
         fun short(u: UUID): String = u.toString().substring(4, 8).uppercase()
@@ -155,8 +160,17 @@ class GimbalLink(private val context: Context) {
         if (!a.isEnabled) { setState(State.ERROR, "Bluetooth is off"); scheduleReconnect(); return }
         closeGatt()
         val device = try { a.getRemoteDevice(address) } catch (e: IllegalArgumentException) { setState(State.ERROR, "Bad address"); return }
-        _info.update { it.copy(state = State.CONNECTING, address = address, name = safeName(device) ?: it.name, message = null) }
-        AppLog.i(TAG, "Connecting to $address")
+        // If another app already holds a connection, it shares our link and may be the one in control.
+        val shared = try { manager?.getConnectedDevices(BluetoothProfile.GATT)?.any { it.address == address } == true } catch (_: Exception) { false }
+        val bonded = try { device.bondState == BluetoothDevice.BOND_BONDED } catch (_: Exception) { null }
+        _info.update {
+            it.copy(
+                state = State.CONNECTING, address = address, name = safeName(device) ?: it.name, bonded = bonded, sharedWithOtherApp = shared,
+                message = if (shared) "Another app (DJI Mimo?) is connected to the gimbal too. Force-stop Mimo." else null,
+            )
+        }
+        AppLog.i(TAG, "Connecting to $address (paired in phone settings: $bonded, already connected by another app: $shared)")
+        if (shared) AppLog.w(TAG, "Another app already has a connection to the gimbal — probably DJI Mimo running in the background")
         gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK, handler)
         handler.removeCallbacks(connectTimeout)
         handler.postDelayed(connectTimeout, 15_000)
@@ -228,8 +242,11 @@ class GimbalLink(private val context: Context) {
             writeChar = svc.getCharacteristic(WRITE)
                 ?: svc.characteristics.firstOrNull { (it.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0 }
             notifyQueue.clear()
+            // Only FFF4 (and FFF5 if it can notify), like the projects that move an OM 7P. FFF3 is opt-in.
             val notifyMask = BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_INDICATE
-            svc.characteristics.filter { (it.properties and notifyMask) != 0 }.forEach { notifyQueue.addLast(it) }
+            val subscribe = setOfNotNull(NOTIFY, WRITE, FFF3.takeIf { listenFff3() })
+            svc.characteristics.filter { (it.properties and notifyMask) != 0 && it.uuid in subscribe }.forEach { notifyQueue.addLast(it) }
+            AppLog.i(TAG, "Subscribing to " + notifyQueue.joinToString { short(it.uuid) })
             enableNextNotification(g)
         }
 

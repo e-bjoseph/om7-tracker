@@ -4,10 +4,13 @@ import kotlin.math.roundToInt
 
 /**
  * Payload builders for the gimbal command set (0x04), plus the safety allow-list.
- * Only motion commands are allowed. Calibration, parameter writes, resets, suspend/lock
- * and anything outside command set 0x04 are refused.
+ * Only motion commands are allowed, plus one read-only question (general 00/01 "what version are you?",
+ * empty payload) used to check that the gimbal hears us. Calibration, parameter writes, resets,
+ * suspend/lock and everything else are refused.
  */
 object GimbalCmd {
+    const val GENERAL = 0x00
+    const val VERSION = 0x01
     const val SET = 0x04
     const val PWM = 0x01
     const val PUSH = 0x05
@@ -53,6 +56,7 @@ object GimbalCmd {
     data class Check(val ok: Boolean, val reason: String)
 
     fun check(cmdSet: Int, cmdId: Int, payload: ByteArray): Check {
+        if (cmdSet == GENERAL && cmdId == VERSION && payload.isEmpty()) return Check(true, "")
         if (cmdSet != SET) return Check(false, "Blocked: only gimbal command set 0x04 is allowed")
         return when (cmdId) {
             SPEED, ANGLE, ORIENT, PWM -> Check(true, "")

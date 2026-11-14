@@ -102,6 +102,34 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
             }
 
             item {
+                Card("0 · Gimbal not moving? Do this first") {
+                    listOf(
+                        "1. Force-stop DJI Mimo: phone Settings → Apps → DJI Mimo → Force stop.",
+                        "2. Phone Settings → Bluetooth: if the gimbal is listed there, tap it → Forget.",
+                        "3. Reset the gimbal's Bluetooth: hold the switch button, shutter button and trigger together for 1 second.",
+                        "4. Below: Scan → Connect. Then run Test 1 and Test 2 and answer the question.",
+                    ).forEach { Text(it, color = Color.White, fontSize = 13.sp) }
+                    val info = status.link
+                    Mono(
+                        "Paired in phone settings: ${info.bonded?.let { if (it) "YES (do step 2)" else "no" } ?: "-"}   " +
+                            "Another app connected: ${if (info.sharedWithOtherApp) "YES (do step 1)" else "no"}",
+                    )
+                    Button(onClick = { vm.diagHearing() }) { Text("Test 1: does the gimbal hear us?") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { vm.diagStrongPan(false) }) { Text("Test 2: big pan ◀") }
+                        Button(onClick = { vm.diagStrongPan(true) }) { Text("Test 2: big pan ▶") }
+                    }
+                    ui.diagQuestion?.let { q ->
+                        Text(q, color = Warn, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { vm.answerDiag(true) }) { Text("Yes, it moved") }
+                            OutlinedButton(onClick = { vm.answerDiag(false) }) { Text("No") }
+                        }
+                    }
+                }
+            }
+
+            item {
                 Card("1 · Connect") {
                     val info = status.link
                     val stateText = when (info.state) {
@@ -281,7 +309,7 @@ private fun Mono(text: String) {
 
 @Composable
 private fun PacketRow(r: PacketMonitor.Row) {
-    val head = "%02X→%02X %02X/%02X  n=%d  %.1fHz  ".format(r.sender, r.receiver, r.cmdSet, r.cmdId, r.count, r.hz)
+    val head = "%02X→%02X %02X/%02X f%02X  n=%d  %.1fHz  ".format(r.sender, r.receiver, r.cmdSet, r.cmdId, r.flags, r.count, r.hz)
     val text = buildAnnotatedString {
         withStyle(SpanStyle(color = Color.Gray)) { append(head) }
         r.payload.forEachIndexed { i, b ->

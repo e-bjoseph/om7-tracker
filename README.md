@@ -21,6 +21,12 @@ A camera app for the **DJI Osmo Mobile 7** on a **Nothing Phone (3a)**: 4K recor
    4. **STOP** (top right) halts all motion at any time. The gimbal's own power button always works too.
 4. Back on the camera screen: tap **Track** (or long-press a subject), then record.
 
+**Gimbal connects but doesn't move?** Gimbal Lab card 0 walks through it: force-stop DJI Mimo (it can stay
+connected in the background and share the link), forget the gimbal in the phone's Bluetooth settings, reset the
+gimbal's Bluetooth (switch + shutter + trigger for 1 s), reconnect, then run *Test 1* (does the gimbal answer a
+read-only version question?) and *Test 2* (one big 60°/s pan, sent exactly like
+[shaun-xenon/osmo-remote](https://github.com/shaun-xenon/osmo-remote), which reports working pan/tilt on an OM 7P).
+
 If anything misbehaves: Gimbal Lab → **Export & share log**, and send the file. It includes the packet table, camera capabilities and any crash.
 
 ## Features

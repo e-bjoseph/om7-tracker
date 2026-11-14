@@ -57,6 +57,8 @@ data class AppSettings(
     val panMotorSign: Int = 0,
     /** True once the automatic direction check (or the Lab test) has set invertPan/invertTilt. */
     val directionChecked: Boolean = false,
+    /** Experimental: also subscribe to FFF3. Off by default — working OM 7P projects only use FFF4. */
+    val listenFff3: Boolean = false,
     val tiltMotorSign: Int = 0,
     val analysisRotationOffset: Int = 0,
     // Lapse & pano
@@ -107,6 +109,7 @@ class SettingsStore(context: Context) {
         put("joystickSpeedDps", s.joystickSpeedDps.toDouble()); put("volumeKeyShutter", s.volumeKeyShutter)
         put("lastDevice", s.lastDevice ?: JSONObject.NULL); put("panMotorSign", s.panMotorSign)
         put("directionChecked", s.directionChecked)
+        put("listenFff3", s.listenFff3)
         put("tiltMotorSign", s.tiltMotorSign); put("analysisRotationOffset", s.analysisRotationOffset)
         put("lapseIntervalS", s.lapseIntervalS.toDouble()); put("hyperlapseFactor", s.hyperlapseFactor)
         put("motionAngleDeg", s.motionAngleDeg.toDouble()); put("motionDurationMin", s.motionDurationMin.toDouble())
@@ -145,6 +148,7 @@ class SettingsStore(context: Context) {
             lastDevice = if (j.has("lastDevice") && !j.isNull("lastDevice")) j.getString("lastDevice") else null,
             panMotorSign = j.optInt("panMotorSign", d.panMotorSign),
             directionChecked = j.optBoolean("directionChecked", d.directionChecked),
+            listenFff3 = j.optBoolean("listenFff3", d.listenFff3),
             tiltMotorSign = j.optInt("tiltMotorSign", d.tiltMotorSign),
             analysisRotationOffset = j.optInt("analysisRotationOffset", d.analysisRotationOffset),
             lapseIntervalS = f("lapseIntervalS", d.lapseIntervalS),

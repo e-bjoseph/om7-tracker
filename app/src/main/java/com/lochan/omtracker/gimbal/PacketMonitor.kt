@@ -10,13 +10,14 @@ class PacketMonitor {
         val receiver: Int,
         val cmdSet: Int,
         val cmdId: Int,
+        val flags: Int,
         val count: Long,
         val hz: Float,
         val payload: ByteArray,
         val changed: BooleanArray,
         val ageMs: Long,
     ) {
-        fun describe() = "%02X→%02X %02X/%02X n=%d %.1fHz [%s]".format(sender, receiver, cmdSet, cmdId, count, hz, payload.toHex())
+        fun describe() = "%02X→%02X %02X/%02X f%02X n=%d %.1fHz [%s]".format(sender, receiver, cmdSet, cmdId, flags, count, hz, payload.toHex())
     }
 
     class Capture {
@@ -44,7 +45,8 @@ class PacketMonitor {
     fun onFrame(f: DumlFrame) {
         val now = SystemClock.uptimeMillis()
         synchronized(entries) {
-            val e = entries.getOrPut(f.key) { Entry(f) }
+            // Keyed by message type *and* flags, so replies (flags 0x80+) show up apart from pushes.
+            val e = entries.getOrPut(f.key or (f.flags.toLong() shl 32)) { Entry(f) }
             val prev = e.last
             e.changed = BooleanArray(f.payload.size) { i -> i >= prev.size || prev[i] != f.payload[i] }
             e.last = f.payload
@@ -64,8 +66,8 @@ class PacketMonitor {
     fun rows(): List<Row> {
         val now = SystemClock.uptimeMillis()
         return synchronized(entries) {
-            entries.values.map {
-                Row(it.f.key, it.f.sender, it.f.receiver, it.f.cmdSet, it.f.cmdId, it.count, it.hz, it.last, it.changed, now - it.lastAt)
+            entries.map { (k, e) ->
+                Row(k, e.f.sender, e.f.receiver, e.f.cmdSet, e.f.cmdId, e.f.flags, e.count, e.hz, e.last, e.changed, now - e.lastAt)
             }
         }
     }
@@ -77,8 +79,8 @@ class PacketMonitor {
 
     /** One line per message type whose payload changed since [snap], listing only the changed bytes. */
     fun diffSince(snap: Map<Long, ByteArray>): List<String> = synchronized(entries) {
-        entries.values.mapNotNull { e ->
-            val old = snap[e.f.key] ?: return@mapNotNull null
+        entries.mapNotNull { (k, e) ->
+            val old = snap[k] ?: return@mapNotNull null
             val cur = e.last
             val idx = (0 until maxOf(old.size, cur.size)).filter { i -> old.getOrNull(i) != cur.getOrNull(i) }
             if (idx.isEmpty()) return@mapNotNull null
