@@ -81,7 +81,6 @@ fun SettingsPanel(vm: MainViewModel, s: AppSettings, onClose: () -> Unit) {
             item { Toggle("Show detected objects", null, s.showDetections) { v -> set { it.copy(showDetections = v) } } }
             item { Toggle("Gesture control", "Palm = start/stop tracking, V sign = record. Uses more battery.", s.gestures) { v -> set { it.copy(gestures = v) } } }
             item { Toggle("V sign starts recording", null, s.gestureRecord) { v -> set { it.copy(gestureRecord = v) } } }
-            item { Toggle("Detector on the GPU (test)", "Runs the person detector's float16 model on the graphics chip. Turn off if tracking gets worse", s.detectorGpu) { v -> set { it.copy(detectorGpu = v) } } }
             item { Text("Framing point: (%.2f, %.2f), eyes for faces at %.2f. Use the Frame button while tracking to drag it.".format(s.framingX, s.framingY, s.faceFramingY), color = Color.Gray, fontSize = 12.sp) }
 
             item { Section("Gimbal") }

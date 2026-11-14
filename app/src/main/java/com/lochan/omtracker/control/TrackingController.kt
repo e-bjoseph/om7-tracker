@@ -48,6 +48,7 @@ class TrackingController(
     private val pause = RunawayCheck()
     private var pauseAxis = 0
     private var pauseWhy = ""
+    private val strikes = ArrayDeque<Long>()
     private var primeD = true // skip the derivative on the first frame after a (re)start: no kick
     // Pan commanded since the subject was last near the centre (second safety net, see guard()).
     private var offCentreTurn = 0f
@@ -201,7 +202,22 @@ class TrackingController(
         lastFrameNs = t.frameNanos
         val deg = if (pauseAxis == 0) atanDeg((2f * t.aimX - 1f) * thX) else -atanDeg((2f * t.aimY - 1f) * thY)
         when (pause.onFrame(t.frameNanos, deg)) {
-            RunawayCheck.Verdict.OURS -> stop("$pauseWhy, and it stayed put while the gimbal held still")
+            RunawayCheck.Verdict.OURS -> {
+                // With the directions already checked, one of these is far more likely the gimbal being turned by
+                // hand (selfies, walking) than a reversed axis. Stop only if it keeps happening.
+                val now = t.frameNanos
+                while (strikes.isNotEmpty() && now - strikes.first() > 30_000_000_000L) strikes.removeFirst()
+                strikes.addLast(now)
+                if (settings.value.directionChecked && strikes.size < 3) {
+                    AppLog.i("Track", "$pauseWhy. Directions were checked, so probably the gimbal moved by hand: carrying on (${strikes.size} of 3 in 30 s)")
+                    yawGuard.reset()
+                    pitchGuard.reset()
+                    primeD = true
+                } else {
+                    strikes.clear()
+                    stop("$pauseWhy, and it stayed put while the gimbal held still")
+                }
+            }
             RunawayCheck.Verdict.SUBJECT_MOVED -> {
                 AppLog.i("Track", "False alarm: the subject kept moving (%.0f° while we held still), it was just fast. Carrying on".format(pause.moved))
                 yawGuard.reset()

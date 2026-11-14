@@ -83,4 +83,25 @@ class TrackCoreTest {
         for (i in 1..3) tm.step(emptyList(), ns(i * 0.1f))
         assertFalse(tm.tracks.any())
     }
+    @Test
+    fun noTwinTrackOnTheFollowedSubject() {
+        val tm = TrackManager()
+        tm.step(listOf(person(0f, 0f)), ns(0f))
+        tm.step(listOf(person(0f, 0.1f)), ns(0.1f))
+        val id = tm.tracks.single().id
+        // NanoTrack moves it along at 20°/s every frame; the detector's boxes arrive 0.2 s late and bigger.
+        var t = 0.1f
+        repeat(24) { k ->
+            t += 0.033f
+            val x = 20f * (t - 0.1f)
+            val nb = WBox(x, 0f, 8f, 20f)
+            tm.get(id)!!.correct(Obs(nb, img, 0.8f, "person", ns(t)), TrackManager.trackerNoise(nb), 0.03f)
+            if (k % 4 == 3) {
+                val td = t - 0.2f
+                val r = tm.step(listOf(Obs(WBox(20f * (td - 0.1f), 0f, 13f, 32f), img, 0.9f, "person", ns(td))), ns(td), protect = id)
+                assertTrue("matched, not a twin", r.matched.containsKey(id) && r.created.isEmpty())
+            }
+        }
+        assertEquals(1, tm.tracks.size)
+    }
 }

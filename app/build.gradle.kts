@@ -15,8 +15,8 @@ android {
         applicationId = "com.lochan.omtracker"
         minSdk = 29
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.4.0"
+        versionCode = 10
+        versionName = "0.4.1"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
@@ -100,14 +100,10 @@ val mediapipeModels = mapOf(
 
 // Extras: the app works without them (each feature switches itself off), so a failed download only warns.
 val optionalModels = mapOf(
-    "blaze_face_full_range.tflite" to
-        "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_full_range/float16/latest/blaze_face_full_range.tflite",
     "mobilenet_v3_small.tflite" to
         "https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_small/float32/latest/mobilenet_v3_small.tflite",
     "pose_landmarker_lite.task" to
         "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task",
-    "efficientdet_lite0_fp16.tflite" to
-        "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/latest/efficientdet_lite0.tflite",
 )
 
 val downloadModels = tasks.register("downloadModels") {

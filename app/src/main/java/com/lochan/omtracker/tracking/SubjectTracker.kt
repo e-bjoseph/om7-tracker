@@ -76,7 +76,6 @@ class SubjectTracker(private val context: Context, private val settings: Setting
 
     // ---- worker thread
     private var detectors: Detectors? = null
-    private var detectorsGpu = false
     private var gestureEngine: GestureEngine? = null
     private val gestureHistory = ArrayDeque<String>()
     private var gestureCooldownUntil = 0L
@@ -91,8 +90,8 @@ class SubjectTracker(private val context: Context, private val settings: Setting
     private class Crop(val id: Int, val box: NRect, val purpose: Purpose)
     private class Job(
         val tNs: Long, val head: FloatArray, val thX: Float, val thY: Float, val w: Int, val h: Int,
-        val objects: Boolean, val faces: Boolean, val farFaces: Boolean, val crops: List<Crop>, val poseBox: NRect?,
-        val gestures: Boolean, val tap: FloatArray?, val palm: FloatArray?, val gpu: Boolean, val bodyPrint: Boolean,
+        val objects: Boolean, val faces: Boolean, val crops: List<Crop>, val poseBox: NRect?,
+        val gestures: Boolean, val tap: FloatArray?, val palm: FloatArray?, val bodyPrint: Boolean,
     )
     private class Result(val job: Job, val objects: List<Det>?, val faces: List<Det>?, val prints: List<Pair<Crop, Fingerprint>>, val head: FloatArray?)
 
@@ -110,6 +109,9 @@ class SubjectTracker(private val context: Context, private val settings: Setting
     private var nanoBox: WBox? = null
     private var holdSinceNs = 0L
     private var contestUntilNs = 0L
+    private var contested = false
+    /** Last time a detection was matched to the chosen track (checked or not). */
+    private var lastMatchNs = 0L
     private var verifyPending = false
     private var mismatches = 0
     private var pendingNanoInit = false
@@ -255,6 +257,7 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         objGallery.clear()
         aimRel = null
         verifyPending = false
+        contested = false
         mismatches = 0
         mode = FollowMode.HOLD
         follow.reset()
@@ -315,15 +318,16 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         // While someone overlaps the subject (or we're checking who it is), NanoTrack may be on the wrong person.
         if (score < 0.35f || tNs < contestUntilNs || verifyPending) return
         val o = Obs(toWorld(nb, head, thX, thY), nb, score, t.label, tNs)
-        t.correct(o, TrackManager.trackerNoise(o.box), 0.15f)
+        t.correct(o, TrackManager.trackerNoise(o.box), 0.03f) // NanoTrack moves the box; the detector sizes it
         lastNanoNs = tNs
         nanoBox = o.box
     }
 
     private fun updateMode(tNs: Long) {
+        // NanoTrack follows a face well even when the face detector misses it (turned head, blur).
         val confirm = when {
             chosenLabel == "object" -> 2_000_000_000L
-            kind == Kind.FACE -> 800_000_000L
+            kind == Kind.FACE -> 2_000_000_000L
             else -> 1_500_000_000L
         }
         // NanoTrack sightings only count while the detector (or a fingerprint check) keeps confirming them:
@@ -374,15 +378,21 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         if (dets != null) {
             val res = tm.step(dets.map { obsOf(it, j) }, j.tNs, protect = id)
             if (res.contested) {
-                if (j.tNs > contestUntilNs) AppLog.i(TAG, "Someone overlaps #$id: keeping to its path until they part")
+                if (!contested) AppLog.i(TAG, "Someone overlaps #$id: keeping to its path until they part")
+                contested = true
                 contestUntilNs = j.tNs + 500_000_000L
+            } else if (contested) {
+                // They've parted: check once that we kept the right one.
+                contested = false
                 verifyPending = true
             }
             matched = res.matched[id]
+            if (matched != null) lastMatchNs = j.tNs
+            val gapLimit = if (kind == Kind.FACE) 1_500_000_000L else 700_000_000L
             matched?.let { m ->
-                if (verifyPending || (lastDetNs > 0 && j.tNs - lastDetNs > 700_000_000L)) {
-                    // Back after a gap or an overlap: make sure it's really them before trusting it.
-                    if (!verifyPending) AppLog.d(TAG, "#$id seen again after %.1f s: checking it's them".format((j.tNs - lastDetNs) / 1e9f))
+                if (verifyPending || lastDetNs == 0L || j.tNs - lastDetNs > gapLimit) {
+                    // Back after a gap, an overlap or a failed check: make sure it's really them first.
+                    if (!verifyPending) AppLog.d(TAG, "#$id seen again after %.1f s: checking it's them".format((j.tNs - lastDetNs).coerceAtLeast(0L) / 1e9f))
                     verifyPending = true
                 } else {
                     lastDetNs = max(lastDetNs, j.tNs)
@@ -445,8 +455,9 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         for ((c, fp) in r.prints) {
             val s = g.best(fp)
             when (c.purpose) {
-                Purpose.GALLERY -> if (c.id == chosen && (g.size < 2 || s >= 0.45f) && g.add(fp)) {
-                    AppLog.d(TAG, "Gallery #${c.id}: ${g.size} views (this one matched %.2f)".format(s))
+                Purpose.GALLERY -> if (c.id == chosen && (g.size < 2 || s >= keepMatch())) {
+                    val before = g.size
+                    if (g.add(fp) && g.size > before) AppLog.d(TAG, "Gallery #${c.id}: ${g.size} views (this one matched %.2f)".format(s))
                 }
                 Purpose.CHECK -> if (c.id == chosen) check(s, r.job.tNs, g.size)
                 Purpose.CANDIDATE -> cands += FollowLogic.Candidate(c.id, s)
@@ -455,8 +466,17 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         if (cands.isNotEmpty() && mode == FollowMode.HOLD) reacquire(cands, r.job.tNs)
     }
 
+    /** Fingerprint score that means "still them". Faces use a general-purpose embedder, so they score lower. */
+    private fun keepMatch() = if (kind == Kind.FACE) 0.30f else 0.45f
+
+    /** Other subjects of the same kind seen in the latest round: the only ones the chosen ID could be mixed up with. */
+    private fun othersInView() = tm.tracks.count { it.id != chosen && it.confirmed && it.missed == 0 }
+
     private fun check(s: Float, tNs: Long, gallerySize: Int) {
-        val ok = gallerySize == 0 || s >= KEEP_MATCH
+        // With nobody else around there's no one to confuse them with: a low score is the light or the angle.
+        val alone = kind != Kind.OBJECT && othersInView() == 0
+        val ok = gallerySize == 0 || s >= keepMatch() || alone
+        if (!ok || s < keepMatch()) AppLog.d(TAG, "Check #$chosen: match %.2f%s".format(s, if (alone && s < keepMatch()) ", low but nobody else around" else ""))
         if (verifyPending) {
             verifyPending = false
             if (ok) {
@@ -484,6 +504,7 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         lastDetNs = 0L
         lastNanoNs = 0L
         mismatches = 0
+        verifyPending = true // a later motion match must pass a fingerprint check first
         nano?.stop()
     }
 
@@ -528,7 +549,8 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         } else if (kind == Kind.FACE) {
             val people = r.objects?.filter { it.label == "person" && it.score >= 0.5f } ?: return
             val tooFar = !selfieCamera && matched != null && matched.img.h < CloseUp.FAR_FACE
-            val outOfSight = j.tNs - lastDetNs > 800_000_000L
+            // On the selfie camera the body is a poor thing to follow (it fills the frame): wait longer for the face.
+            val outOfSight = j.tNs - lastDetNs > (if (selfieCamera) 2_000_000_000L else 1_200_000_000L)
             if (!tooFar && !outOfSight) return
             val faceImg = matched?.img ?: toImage(t.box(), j.head, j.thX, j.thY)
             val body = CloseUp.bodyOf(faceImg, people) ?: return
@@ -673,8 +695,8 @@ class SubjectTracker(private val context: Context, private val settings: Setting
             ?: Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888).also { workBitmap = it }
         Canvas(wb).drawBitmap(bmp, 0f, 0f, null)
         val job = Job(
-            tNs, head, thX, thY, bmp.width, bmp.height, objects, faces, !selfieCamera, crops, poseBox,
-            dueGestures, tap, palm, cfg.detectorGpu, kind == Kind.PERSON,
+            tNs, head, thX, thY, bmp.width, bmp.height, objects, faces, crops, poseBox,
+            dueGestures, tap, palm, kind == Kind.PERSON,
         )
         workerBusy = true
         worker.execute { runJob(job, wb) }
@@ -688,8 +710,10 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         val checkEvery = if (chosenLabel == "object") 700_000_000L else 1_500_000_000L
         if (img != null) {
             val clean = tm.get(id)?.let { t -> tm.tracks.none { it.id != id && it.confirmed && it.box().iou(t.box()) > 0.05f } } ?: false
+            // A pending check only makes sense on a real, fresh sighting (not on where a lost subject used to be).
+            val freshSighting = tNs - lastMatchNs < 500_000_000L
             when {
-                verifyPending || (mode != FollowMode.HOLD && tNs - lastCheckNs >= checkEvery) -> {
+                (verifyPending && freshSighting) || (!verifyPending && mode != FollowMode.HOLD && tNs - lastCheckNs >= checkEvery) -> {
                     out += Crop(id, img, Purpose.CHECK)
                     lastCheckNs = tNs
                 }
@@ -718,10 +742,10 @@ class SubjectTracker(private val context: Context, private val settings: Setting
 
     private fun runJob(j: Job, bmp: Bitmap) {
         try {
-            val d = ensureDetectors(j.gpu)
+            val d = ensureDetectors()
             val image = BitmapImageBuilder(bmp).build()
             val objects = if (j.objects) d.objects(image) else null
-            val faces = if (j.faces) d.faces(image, far = j.farFaces) else null
+            val faces = if (j.faces) d.faces(image) else null
             val prints = if (j.crops.isEmpty()) emptyList() else {
                 val px = IntArray(bmp.width * bmp.height)
                 bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
@@ -742,16 +766,10 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         }
     }
 
-    private fun ensureDetectors(gpu: Boolean): Detectors {
-        val cur = detectors
-        if (cur != null && detectorsGpu == gpu) return cur
-        cur?.close()
-        return Detectors(context, gpu).also {
-            detectors = it
-            detectorsGpu = gpu
-            canPose = it.canPose
-            workerStatus = it.status
-        }
+    private fun ensureDetectors(): Detectors = detectors ?: Detectors(context).also {
+        detectors = it
+        canPose = it.canPose
+        workerStatus = it.status
     }
 
     private fun fingerprint(d: Detectors, image: MPImage, px: IntArray, w: Int, h: Int, b: NRect, body: Boolean): Fingerprint {
@@ -943,8 +961,6 @@ class SubjectTracker(private val context: Context, private val settings: Setting
 
     companion object {
         private const val TAG = "Tracker"
-        /** A fingerprint check this good (0..1) means "still them". */
-        private const val KEEP_MATCH = 0.45f
         val PETS = setOf("cat", "dog", "bird", "horse", "sheep", "cow")
     }
 }

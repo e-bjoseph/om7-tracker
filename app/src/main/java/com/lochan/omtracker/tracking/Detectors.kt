@@ -16,12 +16,13 @@ import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
 import com.lochan.omtracker.core.AppLog
 
 /*
- * MediaPipe models run on the CPU (XNNPACK) by default. The int8 EfficientDet model can't run on MediaPipe's GPU
- * delegate (every frame fails with "ToTensorConverter: input data size does not match"), so the optional GPU
- * mode uses the float16 version of the same detector.
+ * All MediaPipe models run on the CPU (XNNPACK). On the Phone (3a) the float16 detector on the GPU took
+ * 150–180 ms against 55–65 ms for the int8 one on the CPU (0.4.0 log), and the int8 model can't use the GPU.
+ * The full-range face model doesn't fit MediaPipe's face-detector graph (box count check fails), so the
+ * short-range one is used for both cameras.
  */
-private fun base(path: String, gpu: Boolean = false): BaseOptions =
-    BaseOptions.builder().setModelAssetPath(path).setDelegate(if (gpu) Delegate.GPU else Delegate.CPU).build()
+private fun base(path: String): BaseOptions =
+    BaseOptions.builder().setModelAssetPath(path).setDelegate(Delegate.CPU).build()
 
 private fun hasModel(context: Context, name: String) = context.assets.list("models")?.contains(name) == true
 
@@ -98,19 +99,40 @@ private class Slot<T : Any>(private val what: String, private val make: () -> T,
 }
 
 /**
- * MediaPipe models used by the tracker: objects (people, pets, things), faces (short range for the selfie camera,
- * full range for the back camera), an image embedder for fingerprints, and a pose model for where the head is.
- * Created and used only on the tracker's worker thread.
+ * MediaPipe models used by the tracker: objects (people, pets, things), faces, an image embedder for
+ * fingerprints, and a pose model for where the head is. Created and used only on the tracker's worker thread.
  */
-class Detectors(private val context: Context, wantGpu: Boolean) {
-    /** True if the object detector runs on the GPU (float16 model). */
-    var gpu = false
-        private set
+class Detectors(private val context: Context) {
+    private val objects: Slot<ObjectDetector>? = if (!hasModel(context, OBJECT_MODEL)) null else Slot(
+        "Object detector",
+        {
+            ObjectDetector.createFromOptions(
+                context,
+                ObjectDetector.ObjectDetectorOptions.builder()
+                    .setBaseOptions(base("models/$OBJECT_MODEL"))
+                    .setRunningMode(RunningMode.IMAGE)
+                    .setMaxResults(10)
+                    .setScoreThreshold(0.25f)
+                    .build(),
+            )
+        },
+        { it.close() },
+    ).load()
 
-    private var objects: Slot<ObjectDetector>? = makeObjects(wantGpu)
-
-    private val facesNear: Slot<FaceDetector>? = makeFaces(FACE_MODEL, "Face detector")
-    private val facesFar: Slot<FaceDetector>? = makeFaces(FACE_FAR_MODEL, "Face detector (far)")
+    private val faces: Slot<FaceDetector>? = if (!hasModel(context, FACE_MODEL)) null else Slot(
+        "Face detector",
+        {
+            FaceDetector.createFromOptions(
+                context,
+                FaceDetector.FaceDetectorOptions.builder()
+                    .setBaseOptions(base("models/$FACE_MODEL"))
+                    .setRunningMode(RunningMode.IMAGE)
+                    .setMinDetectionConfidence(0.5f)
+                    .build(),
+            )
+        },
+        { it.close() },
+    ).load()
 
     private val embedder: Slot<ImageEmbedder>? = if (!hasModel(context, EMBED_MODEL)) null else Slot(
         "Image embedder",
@@ -145,71 +167,22 @@ class Detectors(private val context: Context, wantGpu: Boolean) {
         AppLog.i("Detect", status)
     }
 
-    private fun makeObjects(useGpu: Boolean): Slot<ObjectDetector>? {
-        fun slot(model: String, onGpu: Boolean) = Slot(
-            if (onGpu) "Object detector (GPU)" else "Object detector",
-            {
-                ObjectDetector.createFromOptions(
-                    context,
-                    ObjectDetector.ObjectDetectorOptions.builder()
-                        .setBaseOptions(base("models/$model", onGpu))
-                        .setRunningMode(RunningMode.IMAGE)
-                        .setMaxResults(10)
-                        .setScoreThreshold(0.25f)
-                        .build(),
-                )
-            },
-            { it.close() },
-        ).load()
-        if (useGpu && hasModel(context, OBJECT_MODEL_GPU)) {
-            val s = slot(OBJECT_MODEL_GPU, true)
-            if (s.engine != null) {
-                gpu = true
-                return s
-            }
-            AppLog.w("Detect", "The GPU detector didn't load; using the CPU one")
-        }
-        gpu = false
-        return if (hasModel(context, OBJECT_MODEL)) slot(OBJECT_MODEL, false) else null
-    }
-
-    private fun makeFaces(model: String, what: String): Slot<FaceDetector>? = if (!hasModel(context, model)) null else Slot(
-        what,
-        {
-            FaceDetector.createFromOptions(
-                context,
-                FaceDetector.FaceDetectorOptions.builder()
-                    .setBaseOptions(base("models/$model"))
-                    .setRunningMode(RunningMode.IMAGE)
-                    .setMinDetectionConfidence(0.5f)
-                    .build(),
-            )
-        },
-        { it.close() },
-    ).load()
-
     val status: String
         get() {
             val parts = ArrayList<String>()
             parts += when {
                 objects == null -> "Object model missing"
-                objects?.problem != null -> objects!!.problem!!
-                objects?.engine == null -> "Object detector off"
-                else -> "Detectors ready (${if (gpu) "GPU" else "CPU"})"
+                objects.problem != null -> objects.problem!!
+                objects.engine == null -> "Object detector off"
+                else -> "Detectors ready (CPU)"
             }
-            if (facesNear?.engine == null) parts += facesNear?.problem ?: "Face model missing"
-            if (facesFar?.engine == null) parts += "far faces use the near model"
+            if (faces?.engine == null) parts += faces?.problem ?: "Face model missing"
             parts += if (embedder?.engine != null) "fingerprints ready" else "fingerprints: colours only"
             parts += if (pose?.engine != null) "pose ready" else "no pose model"
             return parts.joinToString(" · ")
         }
 
     fun objects(image: MPImage): List<Det> {
-        // A GPU detector that keeps failing switches itself off: fall back to the CPU one.
-        if (gpu && objects?.engine == null) {
-            AppLog.w("Detect", "GPU detector stopped; switching to the CPU one")
-            objects = makeObjects(false)
-        }
         return objects?.run(emptyList<Det>()) { od ->
             val w = image.width.toFloat()
             val h = image.height.toFloat()
@@ -221,10 +194,8 @@ class Detectors(private val context: Context, wantGpu: Boolean) {
         } ?: emptyList()
     }
 
-    /** [far] = back camera: use the full-range model (faces up to about 5 m) when it's there. */
-    fun faces(image: MPImage, far: Boolean): List<Det> {
-        val slot = if (far && facesFar?.engine != null) facesFar else facesNear
-        return slot?.run(emptyList<Det>()) { fd ->
+    fun faces(image: MPImage): List<Det> {
+        return faces?.run(emptyList<Det>()) { fd ->
             val w = image.width.toFloat()
             val h = image.height.toFloat()
             fd.detect(image).detections().map { d ->
@@ -277,24 +248,21 @@ class Detectors(private val context: Context, wantGpu: Boolean) {
     /** "objects 24 ms, faces 3 ms, embed 6 ms, pose 20 ms" averaged since the last call. */
     fun timings(): String = listOfNotNull(
         objects?.takeAvgMs()?.takeIf { it >= 0 }?.let { "objects %.0f ms".format(it) },
-        listOfNotNull(facesNear?.takeAvgMs(), facesFar?.takeAvgMs()).filter { it >= 0 }.maxOrNull()?.let { "faces %.0f ms".format(it) },
+        faces?.takeAvgMs()?.takeIf { it >= 0 }?.let { "faces %.0f ms".format(it) },
         embedder?.takeAvgMs()?.takeIf { it >= 0 }?.let { "embed %.0f ms".format(it) },
         pose?.takeAvgMs()?.takeIf { it >= 0 }?.let { "pose %.0f ms".format(it) },
     ).joinToString(", ").ifEmpty { "no detector runs" }
 
     fun close() {
         objects?.shutdown()
-        facesNear?.shutdown()
-        facesFar?.shutdown()
+        faces?.shutdown()
         embedder?.shutdown()
         pose?.shutdown()
     }
 
     companion object {
         const val OBJECT_MODEL = "efficientdet_lite0.tflite"
-        const val OBJECT_MODEL_GPU = "efficientdet_lite0_fp16.tflite"
         const val FACE_MODEL = "blaze_face_short_range.tflite"
-        const val FACE_FAR_MODEL = "blaze_face_full_range.tflite"
         const val EMBED_MODEL = "mobilenet_v3_small.tflite"
         const val POSE_MODEL = "pose_landmarker_lite.task"
         const val GESTURE_MODEL = "gesture_recognizer.task"

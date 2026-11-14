@@ -125,8 +125,9 @@ class FingerprintFollowTest {
     @Test
     fun thermalLevelsAndRates() {
         assertEquals(0, ThermalPolicy.level(Float.NaN, 0))
-        assertEquals(1, ThermalPolicy.level(0.8f, 0))
-        assertEquals(2, ThermalPolicy.level(0.5f, 2))
+        assertEquals("warm but fine (0.4.0 log: 0.85 with light status)", 0, ThermalPolicy.level(0.84f, 1))
+        assertEquals(1, ThermalPolicy.level(0.88f, 1))
+        assertEquals(2, ThermalPolicy.level(0.5f, 3))
         assertEquals(3, ThermalPolicy.level(0.97f, 0))
         assertEquals(-1L, ThermalPolicy.rates(3).gestureMs)
         assertTrue(ThermalPolicy.rates(0).embedMs < ThermalPolicy.rates(2).embedMs)

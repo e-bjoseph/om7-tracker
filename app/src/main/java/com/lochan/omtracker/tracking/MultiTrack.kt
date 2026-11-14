@@ -121,6 +121,15 @@ class Track(val id: Int, first: Obs, private val q: Float) {
     fun box() = WBox(kx.x, ky.x, w, h)
 
     /**
+     * The box at time [t]. The followed track is updated by NanoTrack every frame, so it's usually a little
+     * newer than a detection: wind it back along its velocity so both are compared at the same moment.
+     */
+    fun boxAt(t: Long): WBox {
+        val dt = (t - tNs) / 1e9f
+        return if (dt >= 0f) box() else WBox(kx.x + kx.v * dt, ky.x + ky.v * dt, w, h)
+    }
+
+    /**
      * Corrects with a sighting. One older than the filter state (detections come back a frame or two late) is
      * moved forward along the current velocity first. After a gap, the filter is re-anchored on the sightings
      * themselves (OC-SORT) instead of trusting a long blind prediction.
@@ -178,10 +187,10 @@ class TrackManager(private val q: Float = 300f, private val maxAgeNs: Long = 3_0
     fun step(obs: List<Obs>, tNs: Long, protect: Int? = null, hi: Float = 0.5f): Result {
         tracks.forEach { it.predictTo(tNs) }
         val guarded = get(protect)
-        val contested = guarded != null && run {
-            val pb = guarded.box()
-            val nearObs = obs.count { it.box.iou(pb) > 0.2f }
-            val nearTracks = tracks.count { it !== guarded && it.confirmed && it.box().iou(pb) > 0.3f }
+        val guardedBox = guarded?.boxAt(tNs)
+        val contested = guarded != null && guardedBox != null && run {
+            val nearObs = obs.count { it.box.iou(guardedBox) > 0.2f }
+            val nearTracks = tracks.count { it !== guarded && it.confirmed && it.boxAt(tNs).iou(guardedBox) > 0.3f }
             nearObs >= 2 || nearTracks >= 1
         }
         val pool = tracks.filter { !(contested && it === guarded) }.toMutableList()
@@ -193,13 +202,15 @@ class TrackManager(private val q: Float = 300f, private val maxAgeNs: Long = 3_0
             val pairs = ArrayList<Pair3>()
             for (t in pool) {
                 if (onlySure && !t.confirmed) continue
-                val tb = t.box()
+                val tb = t.boxAt(tNs)
+                // The followed track's size also comes from NanoTrack, which can drift: allow it more slack.
+                val maxRatio = if (t === guarded) 2.2f else 1.6f
                 for (oi in candidates) {
                     if (oi in used) continue
                     val o = obs[oi]
                     if (o.label != t.label) continue
                     val ratio = max(o.box.h, 0.1f) / max(tb.h, 0.1f)
-                    if (ratio > 1.6f || ratio < 1f / 1.6f) continue
+                    if (ratio > maxRatio || ratio < 1f / maxRatio) continue
                     val iou = tb.iou(o.box)
                     val d = tb.distance(o.box)
                     if (iou < minIou && d > 0.35f) continue
@@ -229,7 +240,9 @@ class TrackManager(private val q: Float = 300f, private val maxAgeNs: Long = 3_0
         for (oi in high) {
             if (oi in used) continue
             val o = obs[oi]
-            if (contested && guarded!!.box().iou(o.box) > 0.2f) continue
+            // Never start a second track on top of the followed one: a twin of the subject would then "overlap"
+            // it and steal its sightings. Someone really in front gets an ID once they move apart.
+            if (guardedBox != null && guardedBox.iou(o.box) > (if (contested) 0.2f else 0.3f)) continue
             created += create(o).id
         }
         tracks.removeAll { t ->

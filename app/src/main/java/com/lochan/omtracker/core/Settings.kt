@@ -55,8 +55,6 @@ data class AppSettings(
     val latencyFactor: Float = 0.8f,
     val gestures: Boolean = false,
     val gestureRecord: Boolean = true,
-    /** Test: run the person/object detector on the GPU with its float16 model. */
-    val detectorGpu: Boolean = false,
     // Gimbal
     val invertPan: Boolean = false,
     val invertTilt: Boolean = false,
@@ -113,7 +111,7 @@ class SettingsStore(context: Context) {
         put("showTrackerView", s.showTrackerView)
         put("trackSpeed", s.trackSpeed.name); put("subject", s.subject.name); put("deadzoneDeg", s.deadzoneDeg.toDouble())
         put("trackTilt", s.trackTilt); put("framingX", s.framingX.toDouble()); put("framingY", s.framingY.toDouble())
-        put("faceFramingY", s.faceFramingY.toDouble()); put("detectorGpu", s.detectorGpu)
+        put("faceFramingY", s.faceFramingY.toDouble())
         put("latencyFactor", s.latencyFactor.toDouble())
         put("gestures", s.gestures); put("gestureRecord", s.gestureRecord)
         put("invertPan", s.invertPan); put("invertTilt", s.invertTilt); put("maxSpeedDps", s.maxSpeedDps.toDouble())
@@ -153,7 +151,6 @@ class SettingsStore(context: Context) {
             framingX = f("framingX", d.framingX),
             framingY = f("framingY", d.framingY),
             faceFramingY = f("faceFramingY", d.faceFramingY),
-            detectorGpu = j.optBoolean("detectorGpu", d.detectorGpu),
             latencyFactor = f("latencyFactor", d.latencyFactor),
             gestures = j.optBoolean("gestures", d.gestures),
             gestureRecord = j.optBoolean("gestureRecord", d.gestureRecord),
