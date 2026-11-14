@@ -15,10 +15,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-val Accent = Color(0xFF34D399)
+val Accent = Color(0xFF7DD3FC)
 val Warn = Color(0xFFFBBF24)
 val Danger = Color(0xFFEF4444)
-val Panel = Color(0xCC111316)
+val Panel = Color(0x99121619)
 val PanelSolid = Color(0xFF15171B)
 
 @Composable

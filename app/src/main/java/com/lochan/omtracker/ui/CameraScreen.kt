@@ -65,6 +65,10 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lochan.omtracker.camera.CameraUiState
@@ -149,15 +153,15 @@ fun CameraScreen(vm: MainViewModel, hasCamera: Boolean, onRequestPermissions: ()
                     .padding(start = if (landscape) 96.dp else 16.dp, bottom = if (landscape) 16.dp else 0.dp),
             )
         }
-        if (ui.showPro) ProPanel(vm, cam, Modifier.align(Alignment.BottomCenter).padding(bottom = if (landscape) 8.dp else 200.dp))
+        if (ui.showPro) ProPanel(vm, cam, Modifier.align(if (landscape) Alignment.BottomCenter else Alignment.Center).padding(horizontal = 12.dp, vertical = 8.dp))
         if (settings.showTrackerView) TrackerView(vm, Modifier.align(Alignment.BottomEnd).padding(end = if (landscape) 120.dp else 8.dp, bottom = if (landscape) 8.dp else 220.dp))
         if (settings.histogram) Histogram(vm, Modifier.align(Alignment.TopEnd).padding(top = 52.dp, end = if (landscape) 120.dp else 12.dp))
 
         if (ui.countdown > 0) {
             Text("${ui.countdown}", fontSize = 110.sp, color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.Center))
         }
-        ui.busyText?.let { Pill(it, Modifier.align(Alignment.Center).offset(y = 90.dp)) }
-        ui.message?.let { Pill(it, Modifier.align(Alignment.BottomCenter).padding(bottom = if (landscape) 24.dp else 210.dp)) }
+        ui.busyText?.let { Box(Modifier.align(Alignment.Center).offset(y = 90.dp)) { StatusChip(it, dot = Warn) } }
+        ui.message?.let { Box(Modifier.align(if (landscape) Alignment.BottomCenter else Alignment.Center).padding(bottom = if (landscape) 24.dp else 0.dp).offset(y = if (landscape) 0.dp else 150.dp)) { StatusChip(it, fill = GlassFillStrong) } }
         if (ui.showSettings) SettingsPanel(vm, settings, onClose = { vm.showSettings(false) })
     }
 }
@@ -261,29 +265,35 @@ private fun TopBar(
     onOpenLab: () -> Unit,
     modifier: Modifier,
 ) {
-    Row(modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        val (gText, gColor) = when (gimbal.link.state) {
-            GimbalLink.State.READY -> "Gimbal ✓" to Accent.copy(alpha = 0.85f)
-            GimbalLink.State.CONNECTING, GimbalLink.State.SETTING_UP -> "Gimbal…" to Warn.copy(alpha = 0.85f)
-            else -> "No gimbal" to Panel
-        }
-        Pill(gText, color = gColor, textColor = if (gColor == Panel) Color.White else Color.Black, onClick = onOpenLab)
-        if (ui.tracking) {
-            val label = when (target.status) {
-                TrackStatus.TRACKING -> if (target.follow == FollowMode.COAST) "Following (out of sight)" else "Tracking ${target.label} · ${target.fps.roundToInt()} fps"
-                TrackStatus.LOST -> "Holding · looking for it"
-                TrackStatus.SEARCHING -> "Searching"
-                TrackStatus.IDLE -> "Tracking on"
+    Column(modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val (gText, gDot) = when (gimbal.link.state) {
+                GimbalLink.State.READY -> "OM 7" to Ok
+                GimbalLink.State.CONNECTING, GimbalLink.State.SETTING_UP -> "Connecting" to Warn
+                else -> "No gimbal" to Color(0xFF9CA3AF)
             }
-            Pill(label, color = if (target.status == TrackStatus.TRACKING) Accent.copy(alpha = 0.85f) else Panel, textColor = if (target.status == TrackStatus.TRACKING) Color.Black else Color.White)
+            StatusChip(gText, dot = gDot, onClick = onOpenLab, desc = "Gimbal: $gText. Open Gimbal Lab")
+            if (cam.recording) RecordingPill(cam, vm)
+            else StatusChip(cam.videoLabel.ifEmpty { "…" }, onClick = { vm.showSettings(true) }, desc = "Quality ${cam.videoLabel}. Change in settings")
+            Spacer(Modifier.weight(1f))
+            GlassIconButton("Gimbal Lab", size = 44.dp, onClick = onOpenLab) { iconWrench(it) }
+            GlassIconButton("Settings", size = 44.dp, onClick = { vm.showSettings(true) }) { iconGear(it) }
         }
-        if (cam.recording) RecordingPill(cam, vm)
-        Pill(cam.videoLabel.ifEmpty { "…" })
-        if (cam.error != null) Pill(cam.error, color = Danger)
-        Spacer(Modifier.weight(1f))
-        if (ui.crashed) Pill("Crash log ready", color = Danger, onClick = onOpenLab)
-        IconButton(onClick = onOpenLab) { Icon(Icons.Default.Build, contentDescription = "Gimbal Lab", tint = Color.White) }
-        IconButton(onClick = { vm.showSettings(true) }) { Icon(Icons.Default.Settings, contentDescription = "Settings", tint = Color.White) }
+        // Second line only when there's something to say: tracking state, an error, a crash log.
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+            if (ui.tracking) {
+                val (label, dot) = when (target.status) {
+                    TrackStatus.TRACKING -> (if (target.follow == FollowMode.COAST) "Following · out of sight" else "Tracking ${target.label}") to Accent
+                    TrackStatus.LOST -> "Holding · looking for it" to Warn
+                    TrackStatus.SEARCHING -> "Looking for a subject" to Warn
+                    TrackStatus.IDLE -> "Tracking on" to Accent
+                }
+                StatusChip(label, dot = dot)
+            }
+            if (ui.adjustFraming) StatusChip("Drag to set where the subject sits", dot = Accent)
+            cam.error?.let { StatusChip(it, fill = Danger.copy(alpha = 0.85f)) }
+            if (ui.crashed) StatusChip("Crash log ready", fill = Danger.copy(alpha = 0.85f), onClick = onOpenLab)
+        }
     }
 }
 
@@ -297,124 +307,168 @@ private fun RecordingPill(cam: CameraUiState, vm: MainViewModel) {
         }
     }
     val secs = ((now - cam.recordStartMs) / 1000).coerceAtLeast(0)
+    val blink = (now / 500) % 2 == 0L
     val text = if (cam.lapse) {
         val frames = vm.engine.processor.lapseFrames
-        "● %d:%02d · %d frames (%.1fs)".format(secs / 60, secs % 60, frames, frames / 30f)
+        "%d:%02d · %d frames · %.1fs".format(secs / 60, secs % 60, frames, frames / 30f)
     } else {
-        "● %d:%02d".format(secs / 60, secs % 60)
+        "%d:%02d".format(secs / 60, secs % 60)
     }
-    Pill(text, color = Danger)
+    StatusChip(text, dot = if (blink) Color.White else Color.White.copy(alpha = 0.3f), fill = RecRed.copy(alpha = 0.9f))
 }
 
 // ---------------------------------------------------------------- controls
 
-@Composable
-private fun RoundButton(text: String, active: Boolean = false, onClick: () -> Unit) {
-    Box(
-        Modifier.size(52.dp).background(if (active) Accent else Panel, CircleShape).clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(text, color = if (active) Color.Black else Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
-    }
-}
-
-@Composable
-private fun ShutterButton(mode: CaptureMode, recording: Boolean, busy: Boolean, onClick: () -> Unit) {
-    Box(
-        Modifier.size(76.dp).border(4.dp, Color.White, CircleShape).padding(8.dp).clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        when {
-            recording || busy -> Box(Modifier.size(26.dp).background(Danger, RoundedCornerShape(6.dp)))
-            mode.isPhoto -> Box(Modifier.fillMaxSize().background(Color.White, CircleShape))
-            else -> Box(Modifier.fillMaxSize().background(Danger, CircleShape))
-        }
-    }
+private fun modeName(m: CaptureMode) = when (m) {
+    CaptureMode.PANO -> "Pano"
+    CaptureMode.PHOTO -> "Photo"
+    CaptureMode.VIDEO -> "Video"
+    CaptureMode.DYNAMIC_ZOOM -> "Dolly zoom"
+    CaptureMode.TIMELAPSE -> "Timelapse"
+    CaptureMode.HYPERLAPSE -> "Hyperlapse"
+    CaptureMode.MOTIONLAPSE -> "Motionlapse"
 }
 
 @Composable
 private fun ZoomChips(vm: MainViewModel, cam: CameraUiState, vertical: Boolean) {
     val factors = remember(cam.direct, cam.lensFactor) { vm.engine.sideLenses().map { it.factor } }
     val stops = ZoomStops.stops(cam.minZoom, cam.maxZoom, factors) // the same stops a quick push of the zoom slider jumps between
-    val content: @Composable () -> Unit = {
-        stops.forEach { z ->
-            val active = abs(cam.zoom - z) < 0.05f
-            Pill(
-                if (z < 1f) "%.1fx".format(z) else "${z.roundToInt()}x",
-                color = if (active) Color.White else Panel,
-                textColor = if (active) Color.Black else Color.White,
-                onClick = { vm.engine.setZoom(z, switchLens = true) },
-            )
+    val sel = stops.indexOfFirst { abs(cam.zoom - it) < 0.05f }
+    val labels = stops.mapIndexed { i, z ->
+        when {
+            i == sel -> if (z < 1f) "%.1f×".format(z) else "${z.roundToInt()}×"
+            sel < 0 && i == stops.indexOfLast { it <= cam.zoom } -> "%.1f×".format(cam.zoom) // between stops: show the real zoom here
+            z < 1f -> ".%d".format((z * 10).roundToInt())
+            else -> "${z.roundToInt()}"
         }
-        if (stops.none { abs(cam.zoom - it) < 0.05f }) Pill("%.1fx".format(cam.zoom), color = Color.White, textColor = Color.Black)
     }
-    if (vertical) Column(verticalArrangement = Arrangement.spacedBy(6.dp)) { content() } else Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { content() }
+    val hl = if (sel >= 0) sel else stops.indexOfLast { it <= cam.zoom }.coerceAtLeast(0)
+    Segmented(labels, hl, vertical, stops.map { "Zoom %.1f times".format(it) }) { i -> vm.engine.setZoom(stops[i], switchLens = true) }
+}
+
+@Composable
+private fun ModeStrip(vm: MainViewModel, ui: MainViewModel.UiState, vertical: Boolean, modifier: Modifier = Modifier) {
+    val modes = CaptureMode.entries.toList()
+    val idx = modes.indexOf(ui.mode)
+    val state = androidx.compose.foundation.lazy.rememberLazyListState()
+    LaunchedEffect(idx) { state.animateScrollToItem((idx - 1).coerceAtLeast(0)) }
+    val item: @Composable (CaptureMode) -> Unit = { m ->
+        val on = m == ui.mode
+        val bg by androidx.compose.animation.animateColorAsState(if (on) GlassChip else Color.Transparent, label = "mode")
+        Box(
+            Modifier.height(40.dp).pressable("${modeName(m)} mode", selected = on, role = androidx.compose.ui.semantics.Role.Tab, haptic = Feel::tick) { vm.setMode(m) }
+                .clip(RoundedCornerShape(20.dp)).background(bg).padding(horizontal = 14.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(modeName(m), color = if (on) Color.White else Color.White.copy(alpha = 0.7f), fontSize = 14.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
+        }
+    }
+    if (vertical) LazyColumn(modifier, state = state, horizontalAlignment = Alignment.CenterHorizontally) { items(modes) { item(it) } }
+    else LazyRow(modifier, state = state, horizontalArrangement = Arrangement.spacedBy(2.dp)) { items(modes) { item(it) } }
+}
+
+/** Last photo or clip as a small rounded thumbnail; tap to open it. */
+@Composable
+private fun GalleryButton(cam: CameraUiState, onGallery: () -> Unit) {
+    val context = LocalContext.current
+    var thumb by remember { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    LaunchedEffect(cam.lastMedia) {
+        val uri = cam.lastMedia ?: return@LaunchedEffect
+        thumb = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            try { context.contentResolver.loadThumbnail(uri, android.util.Size(160, 160), null).asImageBitmap() } catch (t: Throwable) { null }
+        }
+    }
+    Box(
+        Modifier.size(52.dp).pressable("Open last photo or video", onClick = onGallery).clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF3A434C)).border(2.dp, Color.White.copy(alpha = 0.85f), RoundedCornerShape(14.dp)),
+    ) {
+        thumb?.let { androidx.compose.foundation.Image(it, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop) }
+    }
+}
+
+@Composable
+private fun FlipButton(vm: MainViewModel) {
+    GlassIconButton("Switch front or back camera", size = 52.dp, onClick = { vm.switchCamera() }) { iconFlip(it) }
+}
+
+/** Main tools: Track, Pro, Frame and More (Centre, Stick, Lens live in More). */
+@Composable
+private fun Tools(vm: MainViewModel, ui: MainViewModel.UiState, more: Boolean, onMore: () -> Unit, vertical: Boolean) {
+    if (vertical) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ToolTile("Track", ui.tracking, Modifier.width(96.dp), "Tracking", onClick = { vm.toggleTracking() }) { iconTarget(it) }
+            ToolTile("Pro", ui.showPro, Modifier.width(96.dp), "Pro controls", onClick = { vm.togglePro() }) { iconSliders(it) }
+            ToolTile("Frame", ui.adjustFraming, Modifier.width(96.dp), "Set framing", onClick = { vm.toggleAdjustFraming() }) { iconFrame(it) }
+            ToolTile("More", more, Modifier.width(96.dp), "More tools", onClick = onMore) { iconMore(it) }
+        }
+    } else {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ToolTile("Track", ui.tracking, Modifier.weight(1.25f), "Tracking", onClick = { vm.toggleTracking() }) { iconTarget(it) }
+            ToolTile("Pro", ui.showPro, Modifier.weight(1f), "Pro controls", onClick = { vm.togglePro() }) { iconSliders(it) }
+            ToolTile("Frame", ui.adjustFraming, Modifier.weight(1f), "Set framing", onClick = { vm.toggleAdjustFraming() }) { iconFrame(it) }
+            ToolTile("", more, Modifier.weight(0.6f), "More tools", onClick = onMore) { iconMore(it) }
+        }
+    }
+}
+
+/** The "More" tray: the less-used tools, each with its name. */
+@Composable
+private fun MoreTray(vm: MainViewModel, ui: MainViewModel.UiState, vertical: Boolean) {
+    val items: List<@Composable (Modifier) -> Unit> = listOf(
+        { m -> ToolTile("Centre", false, m, "Recentre the gimbal", onClick = { vm.recenter() }) { iconCentre(it) } },
+        { m -> ToolTile("Stick", ui.showJoystick, m, "On-screen joystick", onClick = { vm.toggleJoystick() }) { iconStick(it) } },
+        { m -> ToolTile("Lens", false, m, "Next lens", onClick = { vm.cycleLens() }) { iconLens(it) } },
+    )
+    if (vertical) Column(Modifier.glass(RoundedCornerShape(22.dp)).padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { items.forEach { it(Modifier.width(96.dp)) } }
+    else Row(Modifier.fillMaxWidth().glass(RoundedCornerShape(22.dp)).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) { items.forEach { it(Modifier.weight(1f)) } }
 }
 
 @Composable
 private fun LeftControls(vm: MainViewModel, ui: MainViewModel.UiState, cam: CameraUiState, modifier: Modifier) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+    var more by remember { mutableStateOf(false) }
+    Row(modifier.navigationBarsPadding(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
         ZoomChips(vm, cam, vertical = true)
-        Spacer(Modifier.height(4.dp))
-        RoundButton("Track", ui.tracking) { vm.toggleTracking() }
-        RoundButton("Centre") { vm.recenter() }
-        RoundButton("Stick", ui.showJoystick) { vm.toggleJoystick() }
-        RoundButton("Lens") { vm.cycleLens() }
-        RoundButton("Pro", ui.showPro) { vm.togglePro() }
-        RoundButton("Frame", ui.adjustFraming) { vm.toggleAdjustFraming() }
+        Column(Modifier.glass(RoundedCornerShape(24.dp)).padding(8.dp)) { Tools(vm, ui, more, { more = !more }, vertical = true) }
+        androidx.compose.animation.AnimatedVisibility(more) { MoreTray(vm, ui, vertical = true) }
     }
 }
 
 @Composable
 private fun RightControls(vm: MainViewModel, ui: MainViewModel.UiState, cam: CameraUiState, modifier: Modifier, onGallery: () -> Unit) {
-    Column(modifier.width(120.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        LazyColumn(Modifier.height(170.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            items(CaptureMode.entries.toList()) { m -> ModeLabel(m, ui.mode == m) { vm.setMode(m) } }
-        }
-        ShutterButton(ui.mode, cam.recording, ui.busyText != null) { vm.onShutter() }
+    Column(
+        modifier.navigationBarsPadding().width(132.dp).glass(RoundedCornerShape(28.dp)).padding(vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        ModeStrip(vm, ui, vertical = true, modifier = Modifier.height(150.dp))
+        GlassShutter(ui.mode.isPhoto, cam.recording, ui.busyText != null) { vm.onShutter() }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            RoundButton("View", false, onGallery)
-            Box(Modifier.size(52.dp).background(Panel, CircleShape).clickable { vm.switchCamera() }, contentAlignment = Alignment.Center) {
-                Icon(Icons.Default.Refresh, contentDescription = "Switch camera", tint = Color.White)
-            }
+            GalleryButton(cam, onGallery)
+            FlipButton(vm)
         }
     }
 }
 
 @Composable
 private fun PortraitControls(vm: MainViewModel, ui: MainViewModel.UiState, cam: CameraUiState, modifier: Modifier, onGallery: () -> Unit) {
-    Column(modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    var more by remember { mutableStateOf(false) }
+    Column(modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 12.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         ZoomChips(vm, cam, vertical = false)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            RoundButton("Track", ui.tracking) { vm.toggleTracking() }
-            RoundButton("Centre") { vm.recenter() }
-            RoundButton("Stick", ui.showJoystick) { vm.toggleJoystick() }
-            RoundButton("Lens") { vm.cycleLens() }
-            RoundButton("Pro", ui.showPro) { vm.togglePro() }
-            RoundButton("Frame", ui.adjustFraming) { vm.toggleAdjustFraming() }
-        }
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            items(CaptureMode.entries.toList()) { m -> ModeLabel(m, ui.mode == m) { vm.setMode(m) } }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(36.dp)) {
-            RoundButton("View", false, onGallery)
-            ShutterButton(ui.mode, cam.recording, ui.busyText != null) { vm.onShutter() }
-            Box(Modifier.size(52.dp).background(Panel, CircleShape).clickable { vm.switchCamera() }, contentAlignment = Alignment.Center) {
-                Icon(Icons.Default.Refresh, contentDescription = "Switch camera", tint = Color.White)
+        androidx.compose.animation.AnimatedVisibility(more) { MoreTray(vm, ui, vertical = false) }
+        Column(
+            Modifier.fillMaxWidth().glass(RoundedCornerShape(30.dp), GlassFillStrong).padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            ModeStrip(vm, ui, vertical = false)
+            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                GalleryButton(cam, onGallery)
+                GlassShutter(ui.mode.isPhoto, cam.recording, ui.busyText != null) { vm.onShutter() }
+                FlipButton(vm)
             }
+            Tools(vm, ui, more, { more = !more }, vertical = false)
         }
     }
-}
-
-@Composable
-private fun ModeLabel(m: CaptureMode, selected: Boolean, onClick: () -> Unit) {
-    Text(
-        m.label,
-        color = if (selected) Warn else Color.White.copy(alpha = 0.85f),
-        fontSize = 12.sp,
-        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-        modifier = Modifier.clickable(onClick = onClick).padding(horizontal = 8.dp, vertical = 6.dp),
-    )
 }
 
 // ---------------------------------------------------------------- joystick, tracker view, histogram, teleprompter
