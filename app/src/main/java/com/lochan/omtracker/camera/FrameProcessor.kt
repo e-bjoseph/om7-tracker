@@ -130,11 +130,11 @@ class FrameProcessor : SurfaceProcessor {
         val win = directWin ?: return
         if (directEs == EGL14.EGL_NO_SURFACE) directEs = e.createWindowSurface(win)
         e.makeCurrent(directEs)
-        // Fill the screen without stretching (like the main camera's preview): scale to cover, centre, crop.
+        // Show the whole picture without stretching, like the main camera: fit inside, centred, black bars.
         val sz = inp.size
         val uw = (if (uprightRotation % 180 == 90) sz.height else sz.width).toFloat()
         val uh = (if (uprightRotation % 180 == 90) sz.width else sz.height).toFloat()
-        val k = maxOf(directW / uw, directH / uh)
+        val k = minOf(directW / uw, directH / uh)
         val vw = (uw * k).toInt()
         val vh = (uh * k).toInt()
         GLES20.glClearColor(0f, 0f, 0f, 1f)
