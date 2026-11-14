@@ -937,6 +937,45 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun closeButtonSetup() = _ui.update { it.copy(buttonSetup = null) }
 
+    /**
+     * Osmo Mobile 7: records exactly what the zoom slider sends while it's held a little or all the way, each
+     * way, and for quick pushes, with markers in the log (the slider seems to send short blips, not a steady
+     * "held" state, so holding didn't zoom continuously).
+     */
+    fun zoomSliderTest() {
+        if (_ui.value.buttonSetup?.running == true) return
+        if (!link.isReady) { toast("Connect the gimbal first"); return }
+        viewModelScope.launch {
+            fun show(text: String) = _ui.update { it.copy(buttonSetup = ButtonSetup(text)) }
+            buttons.startTrace(70)
+            AppLog.i("Lab", "Zoom slider test started")
+            show("Hands off the zoom slider…")
+            delay(2000)
+            for (how in listOf("UP a little", "UP all the way", "DOWN a little", "DOWN all the way")) {
+                for (n in 2 downTo 1) {
+                    show("Next: push the zoom slider $how and HOLD it\nStarting in $n…")
+                    delay(1000)
+                }
+                AppLog.i("Lab", "Zoom test: push $how and hold - now")
+                for (n in 3 downTo 1) {
+                    show("HOLD it $how… $n")
+                    delay(1000)
+                }
+                AppLog.i("Lab", "Zoom test: $how - let go now")
+                show("LET GO")
+                delay(2000)
+            }
+            for (way in listOf("UP", "DOWN")) {
+                AppLog.i("Lab", "Zoom test: quick pushes $way - now")
+                show("Quick pushes: push $way all the way and let go at once. 3 times.")
+                delay(5000)
+            }
+            AppLog.i("Lab", "Zoom slider test done")
+            buttons.stopTrace()
+            _ui.update { it.copy(buttonSetup = ButtonSetup("Done. Save or share the log (card 9) and send it.", running = false)) }
+        }
+    }
+
     /** Saves the log to Download/OM Tracker, so it can be attached to any chat (sharing to Claude opens a new one). */
     fun saveLog(context: Context) = logAction("Save") {
         val name = AppLog.saveToDownloads(context, logHeader())

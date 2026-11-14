@@ -244,6 +244,7 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
                     if (lastEvent.isNotEmpty()) Text("Last button: $lastEvent", color = Accent, fontSize = 12.sp)
                     val setup = ui.buttonSetup
                     if (!om7 && setup?.running != true) TextButton(onClick = { vm.setupButtons() }) { Text("Set up buttons") }
+                    if (om7 && setup?.running != true) TextButton(onClick = { vm.zoomSliderTest() }) { Text("Zoom slider test (40 s)") }
                     setup?.let { st ->
                         Text(st.prompt, color = Warn, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                         st.results.forEach { Text(it, color = Color.White, fontSize = 12.sp) }

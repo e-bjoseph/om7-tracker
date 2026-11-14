@@ -29,6 +29,9 @@ class ButtonMapper(context: Context) {
     private val watch = HandleWatch()
     @Volatile private var om7Zoom = 0f
     @Volatile private var om7ZoomAtMs = 0L
+    @Volatile private var traceFromMs = 0L
+    @Volatile private var traceUntilMs = 0L
+    private val traceLast = HashMap<Long, ByteArray>()
     private var lastLogMs = 0L
     private var skipped = 0
 
@@ -43,7 +46,7 @@ class ButtonMapper(context: Context) {
                 AppLog.i("Buttons", if (isOm7) "Osmo Mobile 7: using its button layout" else "Gimbal type 0x%02X: using learned buttons".format(f.payload[0].toInt() and 0xFF))
             }
         }
-        watch.onFrame(f)?.let { logHandle(it) }
+        if (tracing) trace(f) else watch.onFrame(f)?.let { logHandle(it) }
         val now = SystemClock.elapsedRealtimeNanos()
         val presses = synchronized(matcher) {
             if (_om7.value && Om7Handle.isHandle(f)) {
@@ -55,6 +58,31 @@ class ButtonMapper(context: Context) {
             matcher.onFrame(f, active(), now)
         }
         presses.forEach { emit(it) }
+    }
+
+    /**
+     * For [seconds], logs every change of the handle message (04/57) and the gimbal's other frequent status
+     * messages (04/27, 04/6F), frame by frame with milliseconds: how the zoom slider reports being held.
+     */
+    fun startTrace(seconds: Int) {
+        synchronized(traceLast) { traceLast.clear() }
+        traceFromMs = SystemClock.uptimeMillis()
+        traceUntilMs = traceFromMs + seconds * 1000L
+    }
+
+    fun stopTrace() {
+        traceUntilMs = 0L
+    }
+
+    val tracing: Boolean get() = SystemClock.uptimeMillis() < traceUntilMs
+
+    private fun trace(f: DumlFrame) {
+        if (f.cmdSet != 0x04 || (f.cmdId != 0x57 && f.cmdId != 0x27 && f.cmdId != 0x6F)) return
+        val changed = synchronized(traceLast) {
+            val prev = traceLast.put(f.key, f.payload)
+            prev == null || !prev.contentEquals(f.payload)
+        }
+        if (changed) AppLog.d("Trace", "+%d ms %02X/%02X [%s]".format(SystemClock.uptimeMillis() - traceFromMs, f.cmdSet, f.cmdId, f.payload.toHex()))
     }
 
     /** True if this key is one of the gimbal's controls. */
