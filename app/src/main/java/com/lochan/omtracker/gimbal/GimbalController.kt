@@ -117,6 +117,7 @@ class GimbalController(
     @Volatile private var lastPushNs = 0L
     private var attOffYaw = Float.NaN
     private var attOffPitch = Float.NaN
+    private var corrLogs = 0
 
     /** Where the camera pointed [yaw, pitch] (degrees from where we started) at a System.nanoTime. */
     fun headingAt(tNs: Long): FloatArray = synchronized(headLock) {
@@ -162,8 +163,21 @@ class GimbalController(
             attOffYaw = my - model[0]
             attOffPitch = mp - model[1]
         }
-        corrRateYaw = (0.5f * StatusPush.angleDiff(my - attOffYaw, model[0])).coerceIn(-20f, 20f)
-        corrRatePitch = (0.5f * ((mp - attOffPitch) - model[1])).coerceIn(-20f, 20f)
+        val ey = StatusPush.angleDiff(my - attOffYaw, model[0])
+        val ep = (mp - attOffPitch) - model[1]
+        if (abs(ey) > 45f || abs(ep) > 45f) {
+            // A big jump (gimbal flipped or recentred by its own buttons): start the comparison afresh
+            // rather than sliding the whole picture of the world for seconds.
+            AppLog.d("Gimbal", "Heading model off by %+.0f° / %+.0f°: re-anchored to the gimbal's attitude".format(ey, ep))
+            attOffYaw = my - model[0]
+            attOffPitch = mp - model[1]
+            corrRateYaw = 0f
+            corrRatePitch = 0f
+        } else {
+            corrRateYaw = (0.5f * ey).coerceIn(-15f, 15f)
+            corrRatePitch = (0.5f * ep).coerceIn(-15f, 15f)
+        }
+        if (++corrLogs % 15 == 0) AppLog.d("Gimbal", "Heading model vs gimbal: %+.1f° yaw, %+.1f° pitch".format(ey, ep))
         lastPushNs = System.nanoTime()
     }
 

@@ -337,6 +337,11 @@ class SubjectTracker(private val context: Context, private val settings: Setting
                 FollowMode.HOLD -> {
                     holdSinceNs = tNs
                     follow.reset()
+                    // Don't let the lost subject's box keep flying along its old speed.
+                    tm.get(chosen)?.let {
+                        it.kx.stopMoving()
+                        it.ky.stopMoving()
+                    }
                     AppLog.i(TAG, "Holding still, looking for #$chosen (${gallery().size} views in its gallery)")
                 }
             }
@@ -696,7 +701,7 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         }
         if (mode == FollowMode.HOLD && tNs - lastCandNs >= max(rates.embedMs / 2, 400L) * 1_000_000L) {
             lastCandNs = tNs
-            val last = tm.get(id)?.box()
+            val last = tm.get(id)?.last?.box // where it was last seen: people often come back the way they left
             tm.tracks
                 .filter { it.confirmed && it.missed == 0 && it.id !in knownOthers && (chosenLabel == "object" || it.label == chosenLabel) }
                 .sortedBy { c -> last?.let { c.box().distance(it) } ?: 0f }

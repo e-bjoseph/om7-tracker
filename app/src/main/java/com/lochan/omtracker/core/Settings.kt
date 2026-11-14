@@ -19,9 +19,9 @@ enum class VideoPreset(val label: String, val uhd: Boolean, val fps: Int) {
 enum class TrackSpeed(
     val label: String, val kp: Float, val kd: Float, val maxDps: Float, val accel: Float, val jerk: Float, val ff: Float, val deadzoneScale: Float,
 ) {
-    CINEMATIC("Cinematic", 1.5f, 0.06f, 30f, 60f, 240f, 0.7f, 1.6f),
-    NORMAL("Normal", 2.4f, 0.10f, 60f, 150f, 900f, 0.8f, 1.0f),
-    SPORT("Sport", 3.4f, 0.15f, 90f, 320f, 2500f, 0.9f, 0.8f),
+    CINEMATIC("Cinematic", 1.5f, 0.06f, 30f, 60f, 240f, 0.6f, 1.6f),
+    NORMAL("Normal", 2.4f, 0.10f, 60f, 150f, 900f, 0.7f, 1.0f),
+    SPORT("Sport", 3.4f, 0.15f, 90f, 320f, 2500f, 0.8f, 0.8f),
 }
 
 enum class SubjectType(val label: String) {

@@ -8,7 +8,7 @@ import kotlin.math.max
  * touched.
  */
 object ThermalPolicy {
-    /** Minimum gap between runs in ms; -1 = off. detectMs 0 = as often as the worker can. */
+    /** Minimum gap between runs in ms; -1 = off. */
     data class Rates(val gestureMs: Long, val embedMs: Long, val detectMs: Long, val poseMs: Long)
 
     /**
@@ -32,9 +32,9 @@ object ThermalPolicy {
     }
 
     fun rates(level: Int): Rates = when {
-        level <= 0 -> Rates(gestureMs = 300, embedMs = 700, detectMs = 0, poseMs = 250)
-        level == 1 -> Rates(gestureMs = 600, embedMs = 1200, detectMs = 100, poseMs = 500)
-        level == 2 -> Rates(gestureMs = -1, embedMs = 2500, detectMs = 180, poseMs = 1000)
-        else -> Rates(gestureMs = -1, embedMs = 5000, detectMs = 300, poseMs = -1)
+        level <= 0 -> Rates(gestureMs = 300, embedMs = 700, detectMs = 100, poseMs = 250)
+        level == 1 -> Rates(gestureMs = 600, embedMs = 1200, detectMs = 150, poseMs = 500)
+        level == 2 -> Rates(gestureMs = -1, embedMs = 2500, detectMs = 250, poseMs = 1000)
+        else -> Rates(gestureMs = -1, embedMs = 5000, detectMs = 400, poseMs = -1)
     }
 }

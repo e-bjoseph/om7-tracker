@@ -69,6 +69,13 @@ class Kalman1D(x0: Float, v0: Float = 0f, posVar: Float = 4f, velVar: Float = 90
         pvv = nvv
     }
 
+    /** Forget the speed (used when a subject has been out of sight for a while: it may have stopped). */
+    fun stopMoving() {
+        v = 0f
+        pxv = 0f
+        pvv = 400f
+    }
+
     fun reset(x0: Float, v0: Float, posVar: Float = 4f, velVar: Float = 400f) {
         x = x0
         v = v0
