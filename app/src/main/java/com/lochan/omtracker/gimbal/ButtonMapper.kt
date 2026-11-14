@@ -70,8 +70,8 @@ class ButtonMapper(context: Context) {
 
     fun held(b: GimbalButton) = synchronized(matcher) { matcher.held(b) }
 
-    /** Zoom slider, -1..1: the sign is the direction, 1 = pushed all the way (OM 7: 0.4 = pushed a little). */
-    fun zoomSpeed(): Float = when {
+    /** Zoom slider position, -1..1: the sign is the direction, 1 = pushed all the way (OM 7: 0.4 = a little). */
+    fun zoomPosition(): Float = when {
         // No fresh report (link lost while pushed): stop rather than keep zooming.
         _om7.value -> if (SystemClock.uptimeMillis() - om7ZoomAtMs < 300) om7Zoom else 0f
         held(GimbalButton.ZOOM_IN) -> 1f

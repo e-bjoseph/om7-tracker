@@ -69,6 +69,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lochan.omtracker.camera.CameraUiState
 import com.lochan.omtracker.camera.CaptureMode
+import com.lochan.omtracker.control.ZoomStops
 import com.lochan.omtracker.core.AppSettings
 import com.lochan.omtracker.gimbal.GimbalController
 import com.lochan.omtracker.gimbal.GimbalLink
@@ -324,12 +325,7 @@ private fun ShutterButton(mode: CaptureMode, recording: Boolean, busy: Boolean, 
 
 @Composable
 private fun ZoomChips(vm: MainViewModel, cam: CameraUiState, vertical: Boolean) {
-    val stops = buildList {
-        if (cam.minZoom < 0.95f) add(cam.minZoom.coerceAtLeast(0.5f))
-        add(1f)
-        if (cam.maxZoom >= 2f) add(2f)
-        if (cam.maxZoom >= 5f) add(5f)
-    }
+    val stops = ZoomStops.stops(cam.minZoom, cam.maxZoom) // the same stops a quick push of the zoom slider jumps between
     val content: @Composable () -> Unit = {
         stops.forEach { z ->
             val active = abs(cam.zoom - z) < 0.05f

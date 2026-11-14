@@ -26,6 +26,8 @@ import com.lochan.omtracker.control.DollyZoom
 import com.lochan.omtracker.control.JoystickSource
 import com.lochan.omtracker.control.ScriptSource
 import com.lochan.omtracker.control.TrackingController
+import com.lochan.omtracker.control.ZoomSlider
+import com.lochan.omtracker.control.ZoomStops
 import com.lochan.omtracker.core.AppLog
 import com.lochan.omtracker.core.ThermalWatch
 import com.lochan.omtracker.core.AppSettings
@@ -63,6 +65,7 @@ import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
+import kotlin.math.pow
 import kotlin.math.sign
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -471,13 +474,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Finishes button press counts, and zooms smoothly while the zoom slider is pushed: about 1.4× a second
-     * when pushed a little (OM 7), 2.2× a second when pushed all the way, easing in and out over ~0.15 s.
+     * Finishes button press counts, and runs the zoom slider like DJI Mimo: a quick push all the way glides to
+     * the next zoom stop (1× ↔ 2×), holding zooms smoothly, about 1.4× a second pushed a little (OM 7) and 2.2×
+     * a second pushed all the way, easing in and out over ~0.15 s.
      */
     private suspend fun gimbalButtonLoop() {
+        val slider = ZoomSlider()
         var speed = 0f
         var last = SystemClock.uptimeMillis()
         var zoomFrom = 0f
+        var goal: Float? = null
+        var goalAt = 0L
         while (true) {
             delay(33)
             val now = SystemClock.uptimeMillis()
@@ -486,12 +493,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             buttons.tick()
             // DynamicZoom drives the zoom itself.
             val off = _ui.value.buttonSetup?.running == true || dolly.active
-            val target = if (off) 0f else buttons.zoomSpeed()
-            speed += (target - speed) * (dt / 0.15f).coerceAtMost(1f)
+            val out = slider.update(if (off) 0f else buttons.zoomPosition(), now * 1_000_000L)
+            if (out.jump != 0) {
+                val cam = engine.state.value
+                val from = goal ?: engine.zoomNow()
+                ZoomStops.next(ZoomStops.stops(cam.minZoom, cam.maxZoom), from, out.jump > 0)?.let {
+                    AppLog.d("Buttons", "Zoom slider quick push: %.2f× → %.2f×".format(from, it))
+                    goal = it
+                    goalAt = now
+                }
+            }
+            if (out.speed != 0f) goal = null // holding again: back to smooth zooming
+            val g = goal
+            if (g != null) {
+                // Glide to the stop in about 0.2 s instead of cutting to it.
+                val cur = engine.zoomNow()
+                val next = cur * (g / cur).pow((dt / 0.07f).coerceAtMost(1f))
+                if (abs(ln(g / next)) < 0.01f || now - goalAt > 1000) {
+                    engine.setZoom(g)
+                    goal = null
+                } else {
+                    engine.setZoom(next)
+                }
+                continue
+            }
+            speed += (out.speed - speed) * (dt / 0.15f).coerceAtMost(1f)
             if (abs(speed) > 0.02f) {
                 if (zoomFrom == 0f) zoomFrom = engine.currentZoom()
                 engine.zoomBy(exp(speed * ZOOM_RATE_LN * dt))
-            } else if (target == 0f) {
+            } else if (out.speed == 0f) {
                 speed = 0f
                 if (zoomFrom != 0f) {
                     AppLog.d("Buttons", "Zoom slider: %.2f× → %.2f×".format(zoomFrom, engine.currentZoom()))

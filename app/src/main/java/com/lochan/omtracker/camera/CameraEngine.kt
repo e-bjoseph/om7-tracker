@@ -5,9 +5,11 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.MeteringRectangle
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Range
@@ -313,10 +315,7 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
      * Multiplies the zoom. Calls in quick succession (a held zoom slider, 30 a second) build on the last ratio
      * asked for: the camera reports its zoom a frame or two late, and building on that made zooming stutter.
      */
-    fun zoomBy(factor: Float) {
-        val base = if (SystemClock.uptimeMillis() - zoomTargetAtMs < 300) zoomTarget else zoomRatio
-        setZoom(base * factor)
-    }
+    fun zoomBy(factor: Float) = setZoom(zoomNow() * factor)
 
     fun focusAt(previewView: PreviewView, x: Float, y: Float, lock: Boolean) {
         val cam = camera ?: return
@@ -546,12 +545,34 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
                 appendLine("OIS modes: $ois")
                 appendLine("Focal lengths: $focal mm, sensor: $phys mm, tan(half long FOV): ${"%.3f".format(tanHalfLongBase)}")
                 appendLine("Timestamp source: $tsSource (0 = unknown, 1 = realtime)")
-                appendLine("Zoom: $zoomRatio")
+                appendLine("Zoom: $zoomRatio (range ${state.value.minZoom}–${state.value.maxZoom})")
+                appendLine("All cameras: ${cameraList()}")
             }
         } catch (t: Throwable) {
             "Camera report failed: ${t.message}"
         }
     }
+
+    /** Every camera the phone lists (id, facing, focal lengths, lenses inside a combined one), for the log. */
+    private fun cameraList(): String = try {
+        val cm = context.getSystemService(CameraManager::class.java)
+        cm.cameraIdList.joinToString { id ->
+            val ch = cm.getCameraCharacteristics(id)
+            val facing = when (ch.get(CameraCharacteristics.LENS_FACING)) {
+                CameraCharacteristics.LENS_FACING_BACK -> "back"
+                CameraCharacteristics.LENS_FACING_FRONT -> "front"
+                else -> "other"
+            }
+            val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.joinToString("/") { "%.2f".format(it) }
+            val phys = if (Build.VERSION.SDK_INT >= 28) ch.physicalCameraIds.takeIf { it.isNotEmpty() }?.joinToString("+", " lenses ") ?: "" else ""
+            "$id $facing $focal mm$phys"
+        }
+    } catch (t: Throwable) {
+        "? (${t.message})"
+    }
+
+    /** The zoom last asked for if that was just now (a slider move in progress), otherwise the camera's own. */
+    fun zoomNow(): Float = if (SystemClock.uptimeMillis() - zoomTargetAtMs < 300) zoomTarget else zoomRatio
 
     fun release() {
         try { stopRecording() } catch (_: Throwable) {}
