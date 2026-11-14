@@ -978,6 +978,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (engine.state.value.recording) { toast("Stop recording first"); return }
         toast("Testing hidden lenses…")
         AppLog.i("Lab", "Lens test start")
+        engine.checkExtras()
         engine.probeHiddenLenses(listOf("2", "3", "4")) {
             AppLog.i("Lab", "Lens test done")
             toast("Lens test done, save the log")

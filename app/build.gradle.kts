@@ -79,6 +79,7 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$camerax")
     implementation("androidx.camera:camera-video:$camerax")
     implementation("androidx.camera:camera-view:$camerax")
+    implementation("androidx.camera:camera-extensions:$camerax")
 
     implementation("com.google.mediapipe:tasks-vision:0.10.14")
     implementation("org.opencv:opencv:4.10.0")

@@ -263,6 +263,32 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
      * Lens test: tries to open each hidden camera id directly (Camera2, one at a time, with our camera paused)
      * and logs whether the phone allows it. [done] runs on the main thread afterwards so the caller can rebind.
      */
+    /** Logs which phone-maker modes (HDR, Night, …) and which HDR video formats this phone gives apps. */
+    fun checkExtras() {
+        val p = provider ?: return
+        val f = androidx.camera.extensions.ExtensionsManager.getInstanceAsync(context, p)
+        f.addListener({
+            try {
+                val em = f.get()
+                val modes = mapOf(
+                    "HDR" to androidx.camera.extensions.ExtensionMode.HDR, "Night" to androidx.camera.extensions.ExtensionMode.NIGHT,
+                    "Bokeh" to androidx.camera.extensions.ExtensionMode.BOKEH, "Face retouch" to androidx.camera.extensions.ExtensionMode.FACE_RETOUCH,
+                    "Auto" to androidx.camera.extensions.ExtensionMode.AUTO,
+                )
+                for ((name, sel) in listOf("back" to CameraSelector.DEFAULT_BACK_CAMERA, "front" to CameraSelector.DEFAULT_FRONT_CAMERA)) {
+                    val ok = modes.filter { em.isExtensionAvailable(sel, it.value) }.keys
+                    AppLog.i(TAG, "Extensions ($name): ${if (ok.isEmpty()) "none" else ok.joinToString()}")
+                }
+            } catch (t: Throwable) { AppLog.i(TAG, "Extensions: not available (${t.message})") }
+            try {
+                val info = camera?.cameraInfo ?: return@addListener
+                val caps = Recorder.getVideoCapabilities(info)
+                AppLog.i(TAG, "Video dynamic ranges: ${caps.supportedDynamicRanges.joinToString { "${it.encoding}/${it.bitDepth}bit" }} (encoding 1=SDR, 2=HDR unspecified, 3=HLG, 4=HDR10, 5=HDR10+)")
+                caps.supportedDynamicRanges.forEach { dr -> AppLog.i(TAG, "  ${dr.encoding}/${dr.bitDepth}: ${caps.getSupportedQualities(dr).joinToString()}") }
+            } catch (t: Throwable) { AppLog.i(TAG, "Video dynamic ranges: unknown (${t.message})") }
+        }, mainExecutor)
+    }
+
     fun probeHiddenLenses(ids: List<String>, done: () -> Unit) {
         provider?.unbindAll()
         val cm = context.getSystemService(CameraManager::class.java)
