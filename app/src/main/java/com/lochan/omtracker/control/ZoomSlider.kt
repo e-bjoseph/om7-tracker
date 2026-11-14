@@ -3,38 +3,71 @@ package com.lochan.omtracker.control
 import kotlin.math.abs
 
 /**
- * The gimbal's zoom slider, used the way DJI Mimo does on an Osmo Mobile 7 (manual: "push once: switch between
- * preset zoom levels; push continuously: change zoom continuously"):
- *  - a quick push all the way and back jumps to the next zoom stop (1× → 2×; the other way, 2× → 1×);
- *  - holding it zooms smoothly: slowly when pushed a little, fast when pushed all the way.
- * Holding only starts zooming after [flickNs], so a quick push jumps cleanly instead of creeping first.
- * Pure Kotlin, unit-tested.
+ * The gimbal's zoom slider, used the way DJI Mimo does (OM 7 manual: "push once: switch between preset zoom
+ * levels; push continuously: change zoom continuously"): a quick push jumps to the next zoom stop (1× → 2×, the
+ * other way 2× → 1×), holding zooms smoothly, slowly at first and faster the longer it's held.
+ *
+ * Two kinds of input: the Osmo Mobile 7 says itself when a hold starts and ends and when a push was quick
+ * ([holdStart], [holdEnd], [click]); other gimbals only say pressed or not ([level]), so a press shorter than
+ * [flickNs] counts as a quick push and a longer one as a hold. Pure Kotlin, unit-tested.
  */
-class ZoomSlider(private val flickNs: Long = 300_000_000L) {
+class ZoomControl(
+    private val flickNs: Long = 300_000_000L,
+    private val rampNs: Long = 1_500_000_000L,
+    private val maxHoldNs: Long = 10_000_000_000L,
+) {
     /** [speed]: -1..1 continuous zoom to apply now. [jump]: +1 next stop up, -1 next stop down, 0 none. */
     data class Out(val speed: Float, val jump: Int)
 
-    private var pushedAt = -1L
-    private var dir = 0
-    private var full = false
+    private var holdDir = 0
+    private var holdSince = 0L
+    private val jumps = ArrayDeque<Int>()
+    private var levelDir = 0
+    private var levelSince = 0L
 
-    /** [pos] = slider position, -1..1: ±0.4 pushed a little, ±1 all the way, 0 at rest. */
-    fun update(pos: Float, now: Long): Out {
-        if (pos == 0f) {
-            val jump = if (pushedAt >= 0 && full && now - pushedAt < flickNs) dir else 0
-            pushedAt = -1L
-            dir = 0
-            full = false
-            return Out(0f, jump)
+    fun holdStart(dir: Int, now: Long) {
+        holdDir = dir
+        holdSince = now
+    }
+
+    fun holdEnd(dir: Int) {
+        if (holdDir == dir) holdDir = 0
+    }
+
+    fun click(dir: Int) {
+        holdDir = 0
+        jumps.addLast(dir)
+    }
+
+    fun stop() {
+        holdDir = 0
+        levelDir = 0
+    }
+
+    /** Pressed (+1 in, -1 out) or not (0), for gimbals that don't report holds themselves. */
+    fun level(dir: Int, now: Long) {
+        if (dir != levelDir) {
+            if (levelDir != 0) {
+                if (now - levelSince < flickNs) click(levelDir) else holdEnd(levelDir)
+            }
+            levelDir = dir
+            levelSince = now
         }
-        val d = if (pos > 0f) 1 else -1
-        if (pushedAt < 0 || d != dir) {
-            pushedAt = now
-            dir = d
-            full = false
-        }
-        if (abs(pos) >= 1f) full = true
-        return Out(if (now - pushedAt >= flickNs) pos else 0f, 0)
+        if (levelDir != 0 && holdDir != levelDir && now - levelSince >= flickNs) holdStart(levelDir, now)
+    }
+
+    fun tick(now: Long): Out {
+        // A "let go" that never arrived (lost report): stop rather than zoom on.
+        if (holdDir != 0 && now - holdSince > maxHoldNs) holdDir = 0
+        val jump = jumps.removeFirstOrNull() ?: 0
+        if (holdDir == 0) return Out(0f, jump)
+        val r = ((now - holdSince).toFloat() / rampNs).coerceIn(0f, 1f)
+        return Out(holdDir * (SLOW + (1f - SLOW) * r * r * (3f - 2f * r)), jump)
+    }
+
+    companion object {
+        /** Starting speed as a share of full speed. */
+        const val SLOW = 0.35f
     }
 }
 

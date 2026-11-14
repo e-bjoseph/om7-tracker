@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentLinkedQueue
 
 fun keyName(code: Int): String = KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_")
 
@@ -27,8 +28,9 @@ class ButtonMapper(context: Context) {
     val events = MutableSharedFlow<ButtonMatcher.Press>(extraBufferCapacity = 16)
     private val matcher = ButtonMatcher()
     private val watch = HandleWatch()
-    @Volatile private var om7Zoom = 0f
-    @Volatile private var om7ZoomAtMs = 0L
+    private val zoomEvents = ConcurrentLinkedQueue<ZoomEvent>()
+    private var lastZoomEvent: ZoomEvent? = null
+    @Volatile private var handleAtMs = 0L
     @Volatile private var traceFromMs = 0L
     @Volatile private var traceUntilMs = 0L
     private val traceLast = HashMap<Long, ByteArray>()
@@ -50,8 +52,14 @@ class ButtonMapper(context: Context) {
         val now = SystemClock.elapsedRealtimeNanos()
         val presses = synchronized(matcher) {
             if (_om7.value && Om7Handle.isHandle(f)) {
-                om7Zoom = Om7Handle.zoom(f.payload)
-                om7ZoomAtMs = SystemClock.uptimeMillis()
+                handleAtMs = SystemClock.uptimeMillis()
+                // Each code lasts one report (sometimes two): act on its first one.
+                val ev = Om7Handle.zoomEvent(f.payload)
+                if (ev != null && ev != lastZoomEvent) {
+                    zoomEvents.add(ev)
+                    AppLog.d("Buttons", "Zoom slider: $ev")
+                }
+                lastZoomEvent = ev
                 // A double press or hold of the trigger (recentre, lock) is the gimbal's, not a tracking toggle.
                 if (Om7Handle.triggerGesture(f.payload)) matcher.block(GimbalButton.TRIGGER, now + 1_000_000_000L)
             }
@@ -98,13 +106,18 @@ class ButtonMapper(context: Context) {
 
     fun held(b: GimbalButton) = synchronized(matcher) { matcher.held(b) }
 
-    /** Zoom slider position, -1..1: the sign is the direction, 1 = pushed all the way (OM 7: 0.4 = a little). */
-    fun zoomPosition(): Float = when {
-        // No fresh report (link lost while pushed): stop rather than keep zooming.
-        _om7.value -> if (SystemClock.uptimeMillis() - om7ZoomAtMs < 300) om7Zoom else 0f
-        held(GimbalButton.ZOOM_IN) -> 1f
-        held(GimbalButton.ZOOM_OUT) -> -1f
-        else -> 0f
+    /** Next zoom slider event from an Osmo Mobile 7 (hold started/ended, quick push), or null. */
+    fun pollZoomEvent(): ZoomEvent? = zoomEvents.poll()
+
+    /** The handle is still reporting (a lost link mid-hold must stop the zoom). */
+    fun handleFresh() = SystemClock.uptimeMillis() - handleAtMs < 500
+
+    /** Other gimbals: the learned zoom controls as pressed (+1 in, -1 out) or not (0). */
+    fun zoomLevel(): Int = when {
+        _om7.value -> 0
+        held(GimbalButton.ZOOM_IN) -> 1
+        held(GimbalButton.ZOOM_OUT) -> -1
+        else -> 0
     }
 
     private fun emit(p: ButtonMatcher.Press) {

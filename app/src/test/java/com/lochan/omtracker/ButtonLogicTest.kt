@@ -7,6 +7,7 @@ import com.lochan.omtracker.gimbal.DumlFrame
 import com.lochan.omtracker.gimbal.GimbalButton
 import com.lochan.omtracker.gimbal.HandleWatch
 import com.lochan.omtracker.gimbal.Om7Handle
+import com.lochan.omtracker.gimbal.ZoomEvent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -132,15 +133,18 @@ class ButtonLogicTest {
         DumlFrame(0x27, 0x02, seq++, 0x40, 0x04, 0x57, byteArrayOf(0, 0, 0, 0, b4.toByte(), b5.toByte(), b6.toByte(), 0), ByteArray(0))
 
     @Test
-    fun om7ZoomSliderHasTwoSpeedsEachWay() {
-        assertEquals(0f, Om7Handle.zoom(om7(0x01).payload), 0f)
-        assertEquals(1f, Om7Handle.zoom(om7(0x81).payload), 0f)
-        assertEquals(0.4f, Om7Handle.zoom(om7(0x01, 0x03).payload), 1e-6f)
-        assertEquals("fully up while still touching the first step", 1f, Om7Handle.zoom(om7(0x81, 0x03).payload), 0f)
-        assertEquals(-0.4f, Om7Handle.zoom(om7(0x01, 0x04).payload), 1e-6f)
-        assertEquals(-1f, Om7Handle.zoom(om7(0x01, 0x18).payload), 0f)
-        assertEquals(-1f, Om7Handle.zoom(om7(0x01, 0x1C).payload), 0f)
-        assertEquals("switch button isn't zoom", 0f, Om7Handle.zoom(om7(0x01, 0x20).payload), 0f)
+    fun om7ZoomSliderCodesAsTraced() {
+        // From the 0.4.6 zoom slider test: hold up = 01 03 … 81 03, hold down = 01 18 … 01 1C,
+        // quick push up = 81 00, quick push down = 01 04.
+        assertEquals(null, Om7Handle.zoomEvent(om7(0x01).payload))
+        assertEquals(ZoomEvent.IN_START, Om7Handle.zoomEvent(om7(0x01, 0x03).payload))
+        assertEquals(ZoomEvent.IN_END, Om7Handle.zoomEvent(om7(0x81, 0x03).payload))
+        assertEquals(ZoomEvent.IN_CLICK, Om7Handle.zoomEvent(om7(0x81).payload))
+        assertEquals(ZoomEvent.OUT_START, Om7Handle.zoomEvent(om7(0x01, 0x18).payload))
+        assertEquals(ZoomEvent.OUT_END, Om7Handle.zoomEvent(om7(0x01, 0x1C).payload))
+        assertEquals(ZoomEvent.OUT_CLICK, Om7Handle.zoomEvent(om7(0x01, 0x04).payload))
+        assertEquals("switch button isn't zoom", null, Om7Handle.zoomEvent(om7(0x01, 0x20).payload))
+        assertEquals("nor is the trigger", null, Om7Handle.zoomEvent(om7(0x11).payload))
     }
 
     @Test

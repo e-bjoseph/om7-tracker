@@ -268,13 +268,19 @@ class ButtonMatcher(private val gapNs: Long = 400_000_000L, private val holdNs: 
     }
 }
 
+/** The zoom slider as the Osmo Mobile 7 reports it: a hold starting or ending, or a quick push, each way. */
+enum class ZoomEvent { IN_START, IN_END, IN_CLICK, OUT_START, OUT_END, OUT_CLICK }
+
 /**
  * The Osmo Mobile 7's controls in its handle message (04/57, bytes 4–7), measured on a unit with the guided
- * setup (0.4.3 log). It reports itself as gimbal type 0x6A (message 04/1C).
+ * setup and the zoom slider test (0.4.3 and 0.4.6 logs). It reports itself as gimbal type 0x6A (message 04/1C).
  *  - byte 4: 0x01 always on; 0x10 trigger pressed once (the gimbal decides); 0x20/0x40 its other trigger
- *    gestures (double press, hold…: recentre, lock), which it handles itself; 0x80 zoom slider pushed fully up.
- *  - byte 5: 0x03 zoom slider a little up, 0x04 a little down, 0x18 fully down; 0x20 switch button.
- *  - byte 6: 0x08 record button.
+ *    gestures (double press, hold…: recentre, lock), which it handles itself.
+ *  - byte 5: 0x20 switch button. Byte 6: 0x08 record button.
+ *  - zoom slider: no steady "held" state, but one-frame codes the gimbal sends once it knows what you did.
+ *    Up: 0x03 in byte 5 = hold started, plus 0x80 in byte 4 = hold ended, 0x80 alone = quick push.
+ *    Down: 0x18 in byte 5 = hold started, 0x1C = hold ended, 0x04 alone = quick push.
+ *    A light and a full push look the same.
  */
 object Om7Handle {
     const val TYPE = 0x6A
@@ -287,14 +293,24 @@ object Om7Handle {
 
     fun isHandle(f: DumlFrame) = f.cmdSet == 0x04 && f.cmdId == 0x57 && f.payload.size >= 7
 
-    /** Zoom slider: 1 fully up (zoom in fast), 0.4 a little up, -0.4 a little down, -1 fully down, 0 at rest. */
-    fun zoom(p: ByteArray): Float {
-        if (p.size < 6) return 0f
+    /** The zoom slider code in this report, or null if there's none. */
+    fun zoomEvent(p: ByteArray): ZoomEvent? {
+        if (p.size < 6) return null
         val b4 = p[4].toInt() and 0xFF
         val b5 = p[5].toInt() and 0xFF
-        val up = if (b4 and 0x80 != 0) 1f else if (b5 and 0x03 != 0) 0.4f else 0f
-        val down = if (b5 and 0x18 != 0) 1f else if (b5 and 0x04 != 0) 0.4f else 0f
-        return up - down
+        val upHold = b5 and 0x03 != 0
+        val upEvent = b4 and 0x80 != 0
+        val downHold = b5 and 0x18 != 0
+        val downEvent = b5 and 0x04 != 0
+        return when {
+            upHold && upEvent -> ZoomEvent.IN_END
+            upHold -> ZoomEvent.IN_START
+            upEvent -> ZoomEvent.IN_CLICK
+            downHold && downEvent -> ZoomEvent.OUT_END
+            downHold -> ZoomEvent.OUT_START
+            downEvent -> ZoomEvent.OUT_CLICK
+            else -> null
+        }
     }
 
     /** One of the trigger's other gestures (double press, hold), which the gimbal acts on by itself. */

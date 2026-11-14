@@ -1,6 +1,6 @@
 package com.lochan.omtracker
 
-import com.lochan.omtracker.control.ZoomSlider
+import com.lochan.omtracker.control.ZoomControl
 import com.lochan.omtracker.control.ZoomStops
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -9,36 +9,54 @@ import org.junit.Test
 class ZoomSliderTest {
     private val ms = 1_000_000L
 
-    /** Feeds slider positions every 55 ms (the gimbal reports about 18 times a second). */
-    private fun run(z: ZoomSlider, vararg pos: Float): List<ZoomSlider.Out> {
-        var t = 0L
-        return pos.map { p -> t += 55 * ms; z.update(p, t) }
+    @Test
+    fun holdZoomsSlowlyThenFasterUntilLetGo() {
+        val z = ZoomControl()
+        z.holdStart(1, 0L)
+        val start = z.tick(10 * ms).speed
+        val later = z.tick(1600 * ms).speed
+        assertTrue("starts slow", start in 0.3f..0.4f)
+        assertEquals("full speed after holding a while", 1f, later, 1e-3f)
+        z.holdEnd(1)
+        assertEquals(0f, z.tick(1700 * ms).speed, 0f)
+        z.holdStart(-1, 2000 * ms)
+        assertTrue(z.tick(2100 * ms).speed < 0f)
+        z.holdEnd(1) // the other way's "let go" doesn't stop it
+        assertTrue(z.tick(2200 * ms).speed < 0f)
     }
 
     @Test
-    fun quickPushAllTheWayJumpsWithoutCreeping() {
-        val out = run(ZoomSlider(), 0f, 0.4f, 1f, 1f, 0f, 0f)
-        assertTrue("no zooming during a flick", out.all { it.speed == 0f })
-        assertEquals(listOf(0, 0, 0, 0, 1, 0), out.map { it.jump })
-        val down = run(ZoomSlider(), 0f, -1f, -1f, 0f)
-        assertEquals(-1, down.last().jump)
+    fun quickPushJumpsOnce() {
+        val z = ZoomControl()
+        z.click(1)
+        assertEquals(1, z.tick(0L).jump)
+        assertEquals(0, z.tick(33 * ms).jump)
+        z.click(-1)
+        assertEquals(-1, z.tick(66 * ms).jump)
     }
 
     @Test
-    fun holdingZoomsSlowOrFastAndNeverJumps() {
-        val light = run(ZoomSlider(), *FloatArray(12) { 0.4f }, 0f)
-        assertEquals(0f, light[3].speed, 0f)
-        assertEquals("slow once held", 0.4f, light[10].speed, 0f)
-        assertEquals(0, light.last().jump)
-        val full = run(ZoomSlider(), 0.4f, 0.4f, 1f, *FloatArray(10) { 1f }, 0f)
-        assertEquals("fast once held all the way", 1f, full[11].speed, 0f)
-        assertEquals("a hold isn't a flick", 0, full.last().jump)
+    fun lostLetGoStopsAfterAWhile() {
+        val z = ZoomControl()
+        z.holdStart(1, 0L)
+        assertEquals(0f, z.tick(11_000 * ms).speed, 0f)
     }
 
     @Test
-    fun aQuickLightTapDoesNothing() {
-        val out = run(ZoomSlider(), 0.4f, 0.4f, 0f)
-        assertTrue(out.all { it.speed == 0f && it.jump == 0 })
+    fun levelInputTellsQuickPushesFromHolds() {
+        val z = ZoomControl()
+        z.level(1, 0L)
+        z.level(1, 100 * ms)
+        z.level(0, 150 * ms)
+        assertEquals("a short press is a quick push", 1, z.tick(160 * ms).jump)
+        z.level(-1, 1000 * ms)
+        assertEquals(0f, z.tick(1100 * ms).speed, 0f)
+        z.level(-1, 1400 * ms)
+        assertTrue("a long press zooms", z.tick(1450 * ms).speed < 0f)
+        z.level(0, 2000 * ms)
+        val out = z.tick(2010 * ms)
+        assertEquals(0f, out.speed, 0f)
+        assertEquals("and doesn't jump when let go", 0, out.jump)
     }
 
     @Test

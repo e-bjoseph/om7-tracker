@@ -232,7 +232,7 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
                     if (om7) {
                         Text(
                             "Osmo Mobile 7: its record button, trigger, switch button and zoom slider work without setup. " +
-                                "Zoom slider: push a little to zoom slowly, all the way to zoom fast.",
+                                "Zoom slider: a quick push jumps 1× ↔ 2× ↔ 5×; hold it to zoom smoothly (it speeds up the longer you hold).",
                             color = Accent, fontSize = 12.sp,
                         )
                     } else {
