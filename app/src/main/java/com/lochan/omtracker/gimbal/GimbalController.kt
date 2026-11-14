@@ -97,6 +97,76 @@ class GimbalController(
     /** Rotation [yawDeg, pitchDeg] we commanded since [fromNs] (System.nanoTime base). */
     fun rotationSince(fromNs: Long): FloatArray = history.integrate(fromNs, System.nanoTime())
 
+    /** Rotation [yawDeg, pitchDeg] we commanded between two System.nanoTime moments. */
+    fun rotationBetween(fromNs: Long, toNs: Long): FloatArray = history.integrate(fromNs, toNs)
+
+    // ---- Camera heading model (camera-view terms), for the tracker's world angles: the rotation we commanded,
+    // delayed a little (the gimbal starts moving a moment after the command), plus a slow correction toward
+    // the gimbal's own attitude, which also sees the handle being turned.
+    private val headLock = Any()
+    private val headT = LongArray(HEAD_N)
+    private val headY = FloatArray(HEAD_N)
+    private val headP = FloatArray(HEAD_N)
+    private var headI = 0
+    private var headCount = 0
+    private var headYaw = 0f
+    private var headPitch = 0f
+    private var lastTickNs = 0L
+    @Volatile private var corrRateYaw = 0f
+    @Volatile private var corrRatePitch = 0f
+    @Volatile private var lastPushNs = 0L
+    private var attOffYaw = Float.NaN
+    private var attOffPitch = Float.NaN
+
+    /** Where the camera pointed [yaw, pitch] (degrees from where we started) at a System.nanoTime. */
+    fun headingAt(tNs: Long): FloatArray = synchronized(headLock) {
+        if (headCount == 0) return floatArrayOf(0f, 0f)
+        val t = tNs - HEAD_LAG_NS
+        var i = (headI - 1 + HEAD_N) % HEAD_N
+        if (t >= headT[i]) return floatArrayOf(headY[i], headP[i])
+        for (k in 1 until headCount) {
+            val prev = (i - 1 + HEAD_N) % HEAD_N
+            if (headT[prev] <= t) {
+                val f = (t - headT[prev]).toFloat() / (headT[i] - headT[prev]).coerceAtLeast(1L)
+                return floatArrayOf(headY[prev] + f * (headY[i] - headY[prev]), headP[prev] + f * (headP[i] - headP[prev]))
+            }
+            i = prev
+        }
+        floatArrayOf(headY[i], headP[i])
+    }
+
+    private fun advanceHeading(now: Long, yaw: Float, pitch: Float) {
+        val dt = if (lastTickNs == 0L) 0f else ((now - lastTickNs) / 1e9f).coerceIn(0f, 0.2f)
+        lastTickNs = now
+        val corr = now - lastPushNs < 1_500_000_000L
+        synchronized(headLock) {
+            headYaw += (yaw + if (corr) corrRateYaw else 0f) * dt
+            headPitch += (pitch + if (corr) corrRatePitch else 0f) * dt
+            headT[headI] = now
+            headY[headI] = headYaw
+            headP[headI] = headPitch
+            headI = (headI + 1) % HEAD_N
+            if (headCount < HEAD_N) headCount++
+        }
+    }
+
+    /** Nudges the heading model toward the gimbal's measured attitude, spread over the next second. */
+    private fun correctHeading(a: Attitude) {
+        if (!a.fromQuat) return
+        val (ps, ts) = viewSigns()
+        val atNs = a.atMs * 1_000_000L // uptimeMillis and System.nanoTime share the same clock
+        val model = headingAt(atNs + HEAD_LAG_NS)
+        val my = a.yaw * ps
+        val mp = a.pitch * ts
+        if (attOffYaw.isNaN() || attOffPitch.isNaN()) {
+            attOffYaw = my - model[0]
+            attOffPitch = mp - model[1]
+        }
+        corrRateYaw = (0.5f * StatusPush.angleDiff(my - attOffYaw, model[0])).coerceIn(-20f, 20f)
+        corrRatePitch = (0.5f * ((mp - attOffPitch) - model[1])).coerceIn(-20f, 20f)
+        lastPushNs = System.nanoTime()
+    }
+
     private fun tick() {
         try {
             val now = System.nanoTime()
@@ -116,6 +186,7 @@ class GimbalController(
                 if (sent) sendSpeed(yaw, pitch, cfg)
                 trackMove(best?.name, yaw, pitch, sent, now)
                 history.add(now, if (ready) yaw else 0f, if (ready) pitch else 0f)
+                advanceHeading(now, if (ready) yaw else 0f, if (ready) pitch else 0f)
                 lastWasZero = isZero
                 activeName = best?.name
                 lastYaw = yaw
@@ -124,6 +195,7 @@ class GimbalController(
                 if (ready && !lastWasZero) sendSpeed(0f, 0f, cfg)
                 trackMove(null, 0f, 0f, false, now)
                 history.add(now, 0f, 0f)
+                advanceHeading(now, 0f, 0f)
                 lastWasZero = true
                 activeName = null
                 lastYaw = 0f
@@ -162,7 +234,11 @@ class GimbalController(
     /** True while the selfie camera is in use. Every source speaks in camera-view terms; see GimbalCmd.viewSigns. */
     @Volatile var frontCamera = false
         set(v) {
-            if (v != field) AppLog.i("Gimbal", if (v) "Selfie camera: tilt flipped (it faces the other way)" else "Back camera: normal tilt")
+            if (v != field) {
+                AppLog.i("Gimbal", if (v) "Selfie camera: tilt flipped (it faces the other way)" else "Back camera: normal tilt")
+                attOffYaw = Float.NaN
+                attOffPitch = Float.NaN
+            }
             field = v
         }
 
@@ -281,6 +357,7 @@ class GimbalController(
         if (prev != null && wasFlag != isFlag) AppLog.w("Gimbal", "Status flag 0x80 turned ${if (isFlag) "ON (gimbal asleep/folded?)" else "off"}")
         if (prev != null && prev.modeByte != a.modeByte) AppLog.d("Gimbal", "Status mode byte %02X → %02X".format(prev.modeByte ?: 0, a.modeByte ?: 0))
         attitude = a
+        correctHeading(a)
         pushCount++
         val span = now - pushWindowStart
         if (span >= 2000) {
@@ -303,5 +380,11 @@ class GimbalController(
             crcErrors = parser.crcErrors,
             writeFailures = link.writeFailures.get(),
         )
+    }
+
+    companion object {
+        private const val HEAD_N = 512
+        /** The camera's actual heading lags the commanded one by about this much. */
+        const val HEAD_LAG_NS = 100_000_000L
     }
 }

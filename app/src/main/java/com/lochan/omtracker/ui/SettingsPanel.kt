@@ -73,14 +73,16 @@ fun SettingsPanel(vm: MainViewModel, s: AppSettings, onClose: () -> Unit) {
 
             item { Section("Tracking") }
             item { Choice("Subject", SubjectType.entries.toList(), s.subject, { it.label }) { v -> set { it.copy(subject = v) } } }
-            item { Choice("Speed", TrackSpeed.entries.toList(), s.trackSpeed, { it.label }) { v -> set { it.copy(trackSpeed = v) } } }
+            item { Choice("Motion style", TrackSpeed.entries.toList(), s.trackSpeed, { it.label }) { v -> set { it.copy(trackSpeed = v) } } }
+            item { Text("Cinematic: slow, soft, up to 30°/s. Normal: up to 60°/s. Sport: up to 90°/s (raise Top speed below to allow it).", color = Color.Gray, fontSize = 12.sp) }
             item { SliderRow("Deadzone", s.deadzoneDeg, 0.5f..8f, "%.1f°") { v -> set { it.copy(deadzoneDeg = v) } } }
             item { Toggle("Follow up/down (tilt)", null, s.trackTilt) { v -> set { it.copy(trackTilt = v) } } }
-            item { SliderRow("Latency compensation", s.latencyFactor, 0f..1.2f, "%.2f") { v -> set { it.copy(latencyFactor = v) } } }
+            item { SliderRow("Look-ahead (prediction)", s.latencyFactor, 0f..1.2f, "%.2f") { v -> set { it.copy(latencyFactor = v) } } }
             item { Toggle("Show detected objects", null, s.showDetections) { v -> set { it.copy(showDetections = v) } } }
             item { Toggle("Gesture control", "Palm = start/stop tracking, V sign = record. Uses more battery.", s.gestures) { v -> set { it.copy(gestures = v) } } }
             item { Toggle("V sign starts recording", null, s.gestureRecord) { v -> set { it.copy(gestureRecord = v) } } }
-            item { Text("Framing point: (%.2f, %.2f). Use the Frame button to drag it.".format(s.framingX, s.framingY), color = Color.Gray, fontSize = 12.sp) }
+            item { Toggle("Detector on the GPU (test)", "Runs the person detector's float16 model on the graphics chip. Turn off if tracking gets worse", s.detectorGpu) { v -> set { it.copy(detectorGpu = v) } } }
+            item { Text("Framing point: (%.2f, %.2f), eyes for faces at %.2f. Use the Frame button while tracking to drag it.".format(s.framingX, s.framingY, s.faceFramingY), color = Color.Gray, fontSize = 12.sp) }
 
             item { Section("Gimbal") }
             item { SliderRow("Top speed", s.maxSpeedDps, 20f..120f, "%.0f°/s") { v -> set { it.copy(maxSpeedDps = v) } } }

@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.MeteringRectangle
 import android.net.Uri
 import android.provider.MediaStore
 import android.util.Range
@@ -46,6 +47,7 @@ import androidx.lifecycle.Observer
 import com.lochan.omtracker.core.AppLog
 import com.lochan.omtracker.core.AppSettings
 import com.lochan.omtracker.core.SettingsStore
+import com.lochan.omtracker.tracking.NRect
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import java.text.SimpleDateFormat
@@ -317,9 +319,28 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         state.update { it.copy(evIndex = index) }
     }
 
+    @Volatile private var subjectRegion: NRect? = null
+
+    /**
+     * Points continuous autofocus and auto-exposure at [r] (upright tracker-image coordinates), or back to the
+     * camera's own choice with null. Only the regions change, nothing is triggered or locked, so focus keeps
+     * following as the subject moves. Skipped for anything set manually in Pro.
+     */
+    fun meterSubject(r: NRect?) {
+        if (r == subjectRegion) return
+        subjectRegion = r
+        pushOptions()
+    }
+
     fun applyManual(m: ManualControls) {
         state.update { it.copy(manual = m) }
+        pushOptions()
+    }
+
+    /** Manual Pro settings plus the subject's focus/exposure regions, as one set of Camera2 options. */
+    private fun pushOptions() {
         val cam = camera ?: return
+        val m = state.value.manual
         val effect = settings.value.colorEffect
         val b = CaptureRequestOptions.Builder()
         if (m.iso != null || m.shutterNs != null) {
@@ -333,7 +354,54 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         }
         if (m.awbMode != CaptureRequest.CONTROL_AWB_MODE_AUTO) b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, m.awbMode)
         if (effect != 0) b.setCaptureRequestOption(CaptureRequest.CONTROL_EFFECT_MODE, effect)
-        Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(b.build())
+        subjectRegion?.let { r ->
+            val c2 = Camera2CameraInfo.from(cam.cameraInfo)
+            val reg = sensorRegion(c2, r)
+            if (reg != null) {
+                val maxAf = c2.getCameraCharacteristic(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+                val maxAe = c2.getCameraCharacteristic(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+                if (m.focusDiopters == null && maxAf > 0) b.setCaptureRequestOption(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(reg))
+                if (m.iso == null && m.shutterNs == null && maxAe > 0) b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(reg))
+            }
+        }
+        try {
+            Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(b.build())
+        } catch (t: Throwable) {
+            AppLog.w(TAG, "Couldn't apply camera options", t)
+        }
+    }
+
+    /**
+     * Converts an upright tracker-image box to sensor coordinates for 3A regions. The tracker image is the
+     * camera stream turned upright, and the stream is the active sensor area cropped to its aspect ratio. With
+     * the zoom-ratio API (Android 11+) regions are relative to the zoomed view, so zoom needs no correction.
+     */
+    private fun sensorRegion(c2: Camera2CameraInfo, r: NRect): MeteringRectangle? {
+        val active = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return null
+        val u = TexMath.uprightToSensor(processor.uprightRotation)
+        val p = TexMath.apply3(u, r.l, r.t)
+        val q = TexMath.apply3(u, r.r, r.b)
+        val x0 = minOf(p[0], q[0]).coerceIn(0f, 1f)
+        val x1 = maxOf(p[0], q[0]).coerceIn(0f, 1f)
+        val y0 = minOf(p[1], q[1]).coerceIn(0f, 1f)
+        val y1 = maxOf(p[1], q[1]).coerceIn(0f, 1f)
+        if (x1 - x0 < 0.01f || y1 - y0 < 0.01f) return null
+        val inSize = processor.inputSize
+        val streamAspect = if (inSize.width > 0 && inSize.height > 0) {
+            maxOf(inSize.width, inSize.height).toFloat() / minOf(inSize.width, inSize.height)
+        } else 16f / 9f
+        val aw = active.width().toFloat()
+        val ah = active.height().toFloat()
+        var cw = aw
+        var ch = ah
+        if (aw / ah < streamAspect) ch = aw / streamAspect else cw = ah * streamAspect
+        val left = active.left + (aw - cw) / 2f
+        val top = active.top + (ah - ch) / 2f
+        val rx = (left + x0 * cw).toInt()
+        val ry = (top + y0 * ch).toInt()
+        val rw = ((x1 - x0) * cw).toInt().coerceAtLeast(32)
+        val rh = ((y1 - y0) * ch).toInt().coerceAtLeast(32)
+        return MeteringRectangle(rx, ry, rw, rh, MeteringRectangle.METERING_WEIGHT_MAX)
     }
 
     // ---------------------------------------------------------------- capture

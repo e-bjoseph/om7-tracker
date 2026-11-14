@@ -2,16 +2,22 @@ package com.lochan.omtracker.control
 
 import com.lochan.omtracker.core.AppLog
 import com.lochan.omtracker.core.SettingsStore
+import com.lochan.omtracker.core.TrackSpeed
 import com.lochan.omtracker.gimbal.GimbalController
 import com.lochan.omtracker.tracking.SubjectTracker
+import com.lochan.omtracker.tracking.FollowMode
 import com.lochan.omtracker.tracking.TargetState
 import com.lochan.omtracker.tracking.TrackStatus
 import kotlin.math.abs
 
 /**
- * Turns the tracked subject's position into smooth pan/tilt speeds, 25 times a second:
- * angle error → subtract rotation already commanded since the frame (latency fix) → soft deadzone →
- * PD → acceleration limit → clamp.
+ * Turns the tracked subject into smooth pan/tilt speeds, 25 times a second.
+ *
+ * speed = the subject's own angular speed (feedforward, so the gimbal moves WITH it instead of lagging and
+ * catching up) + a correction for what's left of the error. The error is predicted for a moment ahead (camera,
+ * detector and gimbal delays) using what we already turned since the frame and the subject's speed. The result
+ * goes through a jerk-limited shaper: soft starts, soft stops, no snapping. While the subject is out of sight
+ * the tracker "coasts" on its predicted position, then "holds" (we ease to a stop).
  */
 class TrackingController(
     private val tracker: SubjectTracker,
@@ -22,8 +28,8 @@ class TrackingController(
     override val name = "tracking"
     override val priority = 10
 
-    private var cmdYaw = 0f
-    private var cmdPitch = 0f
+    private val shapeYaw = MotionShaper()
+    private val shapePitch = MotionShaper()
     private var lastTickNs = 0L
     private var lastFrameNs = 0L
     private var prevErrYaw = 0f
@@ -49,7 +55,7 @@ class TrackingController(
 
     override fun speed(nowNs: Long): FloatArray? {
         val cfg = settings.value
-        val sp = cfg.trackSpeed
+        val prof = cfg.trackSpeed
         val dt = if (lastTickNs == 0L) 0.04f else ((nowNs - lastTickNs) / 1e9f).coerceIn(0.005f, 0.2f)
         lastTickNs = nowNs
         val t = tracker.state.value
@@ -60,23 +66,41 @@ class TrackingController(
             pause.cancel()
             offCentreTurn = 0f
             lastGuardNs = 0L
-            return easeToZero(sp.accel * dt)
+            return easeToStop(dt, prof)
         }
 
         val (thX, thY) = tanHalves(t, tanHalfLong())
         if (pause.active) return holdForCheck(t, thX, thY)
+        val face = t.label == "face"
+        val selfie = tracker.selfieCamera && face
+        val fy = if (face) cfg.faceFramingY else cfg.framingY
         val angX = atanDeg((2f * t.aimX - 1f) * thX) - atanDeg((2f * cfg.framingX - 1f) * thX)
-        val angY = atanDeg((2f * t.aimY - 1f) * thY) - atanDeg((2f * cfg.framingY - 1f) * thY)
-        val turned = gimbal.rotationSince(t.frameNanos)
-        var eYaw = angX - cfg.latencyFactor * turned[0]
-        var ePitch = if (cfg.trackTilt) -angY - cfg.latencyFactor * turned[1] else 0f
-        eYaw = softDeadzone(eYaw, cfg.deadzoneDeg)
-        ePitch = softDeadzone(ePitch, cfg.deadzoneDeg * 1.3f)
+        val angY = atanDeg((2f * t.aimY - 1f) * thY) - atanDeg((2f * fy - 1f) * thY)
+        // What the camera has actually turned since the frame (commands take ~0.1 s to show), and where the
+        // subject will be a moment from now.
+        val lag = GimbalController.HEAD_LAG_NS
+        val turned = gimbal.rotationBetween(t.frameNanos - lag, nowNs - lag)
+        val ahead = (nowNs - t.frameNanos) / 1e9f + 0.15f * cfg.latencyFactor
+        val vx = deadband(t.vx, 1.5f)
+        val vy = if (cfg.trackTilt) deadband(t.vy, 1.5f) else 0f
+        var eYaw = angX - turned[0] + vx * ahead
+        var ePitch = if (cfg.trackTilt) -angY - turned[1] + vy * ahead else 0f
+        val dz = cfg.deadzoneDeg * prof.deadzoneScale * (if (selfie) 1.5f else 1f)
+        eYaw = softDeadzone(eYaw, dz)
+        ePitch = softDeadzone(ePitch, dz * 1.3f)
 
         if (t.frameNanos != lastFrameNs) {
-            if (guard(t, thX, thY)) {
-                lastFrameNs = t.frameNanos
-                return floatArrayOf(0f, 0f)
+            if (t.follow == FollowMode.FOLLOW) {
+                if (guard(t, thX, thY)) {
+                    lastFrameNs = t.frameNanos
+                    shapeYaw.reset()
+                    shapePitch.reset()
+                    return floatArrayOf(0f, 0f)
+                }
+            } else {
+                // Coasting on a prediction: nothing real to judge the directions by.
+                yawGuard.reset()
+                pitchGuard.reset()
             }
             val fdt = if (lastFrameNs == 0L) 0.033f else ((t.frameNanos - lastFrameNs) / 1e9f).coerceIn(0.01f, 0.3f)
             if (primeD) {
@@ -92,14 +116,31 @@ class TrackingController(
             lastFrameNs = t.frameNanos
         }
 
-        val maxDps = minOf(sp.maxDps, cfg.maxSpeedDps)
-        val targetYaw = (sp.kp * eYaw + sp.kd * dYaw).coerceIn(-maxDps, maxDps)
-        val targetPitch = (sp.kp * ePitch + sp.kd * dPitch).coerceIn(-maxDps, maxDps)
-        val step = sp.accel * dt
-        cmdYaw += (targetYaw - cmdYaw).coerceIn(-step, step)
-        cmdPitch += (targetPitch - cmdPitch).coerceIn(-step, step)
-        debug = "err %.1f° / %.1f°  →  %.1f / %.1f °/s".format(eYaw, ePitch, cmdYaw, cmdPitch)
+        // Selfies: calmer (Cinematic speed) unless Sport is chosen.
+        val cap = minOf(prof.maxDps, cfg.maxSpeedDps, if (selfie && prof != TrackSpeed.SPORT) 30f else Float.MAX_VALUE)
+        val wantYaw = (prof.ff * vx + prof.kp * eYaw + prof.kd * dYaw).coerceIn(-cap, cap)
+        val wantPitch = (prof.ff * vy + prof.kp * ePitch + prof.kd * dPitch).coerceIn(-cap, cap)
+        val cmdYaw = shapeYaw.step(wantYaw, dt, prof.accel, prof.jerk)
+        val cmdPitch = shapePitch.step(wantPitch, dt, prof.accel, prof.jerk)
+        debug = "%s err %.1f° / %.1f°, subject %+.0f / %+.0f °/s  →  %.1f / %.1f °/s".format(t.follow, eYaw, ePitch, vx, vy, cmdYaw, cmdPitch)
         return floatArrayOf(cmdYaw, cmdPitch)
+    }
+
+    /** Smooth stop (jerk-limited); null once stopped so lower-priority sources can run. */
+    private fun easeToStop(dt: Float, prof: TrackSpeed): FloatArray? {
+        val y = shapeYaw.step(0f, dt, prof.accel * 1.5f, prof.jerk * 1.5f)
+        val p = shapePitch.step(0f, dt, prof.accel * 1.5f, prof.jerk * 1.5f)
+        if (abs(y) < 0.05f && abs(p) < 0.05f) {
+            shapeYaw.reset()
+            shapePitch.reset()
+            lastFrameNs = 0L
+            dYaw = 0f
+            dPitch = 0f
+            primeD = true
+            debug = ""
+            return null
+        }
+        return floatArrayOf(y, p)
     }
 
     /**
@@ -137,8 +178,6 @@ class TrackingController(
             pauseAxis = axis
             pauseWhy = it
             pause.start(f)
-            cmdYaw = 0f
-            cmdPitch = 0f
             return true
         }
         // Second net: lots of panning while the subject never gets near the centre means something is off
@@ -156,8 +195,8 @@ class TrackingController(
 
     /** While RunawayCheck watches: keep the gimbal still, then stop (really reversed) or carry on (just fast). */
     private fun holdForCheck(t: TargetState, thX: Float, thY: Float): FloatArray {
-        cmdYaw = 0f
-        cmdPitch = 0f
+        shapeYaw.reset()
+        shapePitch.reset()
         if (t.frameNanos == lastFrameNs) return floatArrayOf(0f, 0f)
         lastFrameNs = t.frameNanos
         val deg = if (pauseAxis == 0) atanDeg((2f * t.aimX - 1f) * thX) else -atanDeg((2f * t.aimY - 1f) * thY)
@@ -181,25 +220,9 @@ class TrackingController(
         pause.cancel()
         offCentreTurn = 0f
         lastGuardNs = 0L
-        cmdYaw = 0f
-        cmdPitch = 0f
+        shapeYaw.reset()
+        shapePitch.reset()
         onRunaway?.invoke(reason.substringBefore(", and it"))
-    }
-
-    private fun easeToZero(step: Float): FloatArray? {
-        if (abs(cmdYaw) < 0.01f && abs(cmdPitch) < 0.01f) {
-            cmdYaw = 0f
-            cmdPitch = 0f
-            lastFrameNs = 0L
-            dYaw = 0f
-            dPitch = 0f
-            primeD = true
-            debug = ""
-            return null
-        }
-        cmdYaw = towardZero(cmdYaw, step)
-        cmdPitch = towardZero(cmdPitch, step)
-        return floatArrayOf(cmdYaw, cmdPitch)
     }
 
     companion object {

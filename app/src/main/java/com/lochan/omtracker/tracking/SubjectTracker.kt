@@ -2,31 +2,46 @@ package com.lochan.omtracker.tracking
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.os.SystemClock
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.framework.image.MPImage
 import com.lochan.omtracker.camera.FrameProcessor
+import com.lochan.omtracker.control.atanDeg
 import com.lochan.omtracker.core.AppLog
 import com.lochan.omtracker.core.AppSettings
 import com.lochan.omtracker.core.SettingsStore
 import com.lochan.omtracker.core.SubjectType
+import com.lochan.omtracker.core.ThermalPolicy
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.tan
 
 /**
  * Finds and follows the subject on small upright frames from [FrameProcessor].
- * A detector runs every few frames (and whenever confidence drops); NanoTrack follows the box on every frame.
+ *
+ * Two threads. The tracker thread runs NanoTrack on the chosen subject every frame and does the bookkeeping;
+ * a worker thread runs the slower models (detector, faces, fingerprints, pose, gestures) on a copy of the frame
+ * and hands the results back, so the two never wait for each other. Everyone in view gets an ID (TrackManager)
+ * in world angles, which keeps late results lined up. The chosen ID keeps a gallery of fingerprints; that
+ * gallery, not a guess, decides who it is after someone walks in front or when they come back into the frame.
  */
 class SubjectTracker(private val context: Context, private val settings: SettingsStore) : FrameProcessor.AnalysisSink {
     private val exec = Executors.newSingleThreadExecutor { r -> Thread(r, "tracker").apply { priority = Thread.NORM_PRIORITY + 1 } }
+    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "detector") }
     @Volatile private var busy = false
+    @Volatile private var workerBusy = false
     private var bitmap: Bitmap? = null
+    private var workBitmap: Bitmap? = null
+    private val results = ConcurrentLinkedQueue<Result>()
 
     private val _state = MutableStateFlow(TargetState())
     val state: StateFlow<TargetState> = _state
@@ -37,10 +52,17 @@ class SubjectTracker(private val context: Context, private val settings: Setting
     /** Whole-picture motion, used by the automatic direction check. */
     val probe = MotionProbe()
 
+    /** Camera heading [yaw, pitch] in degrees (camera-view terms) at a System.nanoTime; set by the app. */
+    @Volatile var headingAt: (Long) -> FloatArray = { floatArrayOf(0f, 0f) }
+    /** tan(half field of view) along the long side at the current zoom; set by the app. */
+    @Volatile var tanHalfLong: () -> Float = { 0.73f }
+    /** 0 = cool … 3 = hot (ThermalPolicy); set by the app. */
+    @Volatile var thermalLevel: () -> Int = { 0 }
+
     @Volatile var enabled = false
         private set
 
-    /** Set by the app. The selfie camera starts face-first; a camera switch means the old box is meaningless. */
+    /** Set by the app. The selfie camera starts face-first; a camera switch means the old subject is meaningless. */
     @Volatile var selfieCamera = false
         set(v) {
             if (v != field) cameraChanged = true
@@ -52,34 +74,73 @@ class SubjectTracker(private val context: Context, private val settings: Setting
     @Volatile private var enableRequest = false
     @Volatile private var disableRequest = false
 
+    // ---- worker thread
     private var detectors: Detectors? = null
+    private var detectorsGpu = false
+    private var gestureEngine: GestureEngine? = null
+    private val gestureHistory = ArrayDeque<String>()
+    private var gestureCooldownUntil = 0L
+    private var lastTimingNs = 0L
+    @Volatile private var workerStatus = "Loading models…"
+    @Volatile private var workerTimings = ""
+    @Volatile private var canPose = false
+
+    // ---- tracker thread
+    private enum class Kind { PERSON, FACE, PET, OBJECT }
+    private enum class Purpose { GALLERY, CHECK, CANDIDATE }
+    private class Crop(val id: Int, val box: NRect, val purpose: Purpose)
+    private class Job(
+        val tNs: Long, val head: FloatArray, val thX: Float, val thY: Float, val w: Int, val h: Int,
+        val objects: Boolean, val faces: Boolean, val farFaces: Boolean, val crops: List<Crop>, val poseBox: NRect?,
+        val gestures: Boolean, val tap: FloatArray?, val palm: FloatArray?, val gpu: Boolean, val bodyPrint: Boolean,
+    )
+    private class Result(val job: Job, val objects: List<Det>?, val faces: List<Det>?, val prints: List<Pair<Crop, Fingerprint>>, val head: FloatArray?)
+
     private var nano: NanoTracker? = null
     private var nanoTried = false
-    private var gestureEngine: GestureEngine? = null
-    private var detectFailures = 0
-    private var lastStatsNs = 0L
-    private var statsFrames = 0
-
+    private var kind = Kind.PERSON
     private var status = TrackStatus.IDLE
-    private var box: NRect? = null
-    private var label = ""
-    private var conf = 0f
-    private var lastSeenNs = 0L
-    /** Last time the detector confirmed the tracked person/face/pet (NanoTrack alone can drift onto background). */
-    private var lastMatchNs = 0L
-    private var lostSinceNs = 0L
+    private val tm = TrackManager()
+    private var chosen: Int? = null
+    private var chosenLabel = ""
+    private val follow = FollowLogic()
+    private var mode = FollowMode.HOLD
+    private var lastDetNs = 0L
+    private var lastNanoNs = 0L
+    private var nanoBox: WBox? = null
+    private var holdSinceNs = 0L
+    private var contestUntilNs = 0L
+    private var verifyPending = false
+    private var mismatches = 0
+    private var pendingNanoInit = false
+    private val knownOthers = HashSet<Int>()
+    private val bodyGallery = Gallery()
+    private val faceGallery = Gallery()
+    private val objGallery = Gallery()
+    private var lastGalleryNs = 0L
+    private var lastCheckNs = 0L
+    private var lastCandNs = 0L
+    private var lastPoseNs = 0L
+    private var lastGestureNs = 0L
+    private var lastPersonsNs = 0L
+    private var lastJobNs = 0L
+    private var lastLookLogNs = 0L
+    /** Aim point inside the chosen body box (0..1 across, 0..1 down) from the linked face or the pose. */
+    private var aimRel: FloatArray? = null
+    private var aimRelNs = 0L
+    private var displayDets: List<Det> = emptyList()
+    private var displayDetsNs = 0L
     private var note: String? = null
-    private var lastDets: List<Det> = emptyList()
-    private var lastDetsNs = 0L
 
     private var frameIndex = 0L
     private var fpsWindowStart = 0L
     private var fpsFrames = 0
     private var fps = 0f
+    private var lastStatsNs = 0L
+    private var statsFrames = 0
+    private var statsResults = 0
     private val fx = OneEuro(1.2f, 0.8f)
     private val fy = OneEuro(1.2f, 0.8f)
-    private val gestureHistory = ArrayDeque<String>()
-    private var gestureCooldownUntil = 0L
     private var clockBase = -1 // 0: System.nanoTime, 1: elapsedRealtimeNanos
 
     // ---------------------------------------------------------------- public controls (any thread)
@@ -124,309 +185,605 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         return if (clockBase == 1) now - (rt - ts) else ts
     }
 
-    // ---------------------------------------------------------------- processing (tracker thread)
+    // ---------------------------------------------------------------- tracker thread
 
-    private fun ensureModels(cfg: AppSettings) {
-        if (detectors == null) detectors = Detectors(context)
+    private fun process(bmp: Bitmap, tNs: Long) {
+        val cfg = settings.value
         if (!nanoTried) {
             nanoTried = true
             nano = NanoTracker(context).takeIf { it.available }
         }
-        if (cfg.gestures && gestureEngine == null) gestureEngine = GestureEngine(context)
-        modelStatus.value = listOfNotNull(
-            detectors?.status,
-            if (nano == null) "NanoTrack unavailable (detector-only tracking)" else "NanoTrack ready",
-            gestureEngine?.status,
-        ).joinToString(" · ")
-    }
-
-    private fun process(bmp: Bitmap, tNs: Long) {
-        val cfg = settings.value
-        ensureModels(cfg)
         if (probe.active) probe.onFrame(bmp)
         frameIndex++
         updateFps(tNs)
-        val image = BitmapImageBuilder(bmp).build()
-        var dets: List<Det>? = null
-        val detect: () -> List<Det> = {
-            dets ?: runDetector(image, cfg.subject, label).also { d ->
-                dets = d
-                lastDets = d
-                lastDetsNs = tNs
-            }
-        }
+        val thL = tanHalfLong()
+        val ratio = minOf(bmp.width, bmp.height).toFloat() / maxOf(bmp.width, bmp.height)
+        val portrait = bmp.height >= bmp.width
+        val thX = if (portrait) thL * ratio else thL
+        val thY = if (portrait) thL else thL * ratio
+        val head = headingAt(tNs)
 
-        if (disableRequest) {
-            disableRequest = false
-            stopTracking(TrackStatus.IDLE, null)
+        handleRequests(cfg)
+        while (true) {
+            val r = results.poll() ?: break
+            statsResults++
+            try { onResult(r, cfg) } catch (t: Throwable) { AppLog.e(TAG, "Using detector results failed", t) }
         }
-        if (enableRequest) {
-            enableRequest = false
-            if (status == TrackStatus.IDLE) {
-                status = TrackStatus.SEARCHING
-                note = if (cfg.subject == SubjectType.OBJECT) "Long-press the subject to track it" else "Looking for a ${cfg.subject.label.lowercase()}…"
-            }
+        if (chosen != null && (status == TrackStatus.TRACKING || status == TrackStatus.LOST)) {
+            if (pendingNanoInit) initNano(bmp, head, thX, thY)
+            nanoStep(bmp, tNs, head, thX, thY)
+            updateMode(tNs)
         }
-        if (cameraChanged) {
-            cameraChanged = false
-            if (status == TrackStatus.TRACKING || status == TrackStatus.LOST) {
-                nano?.stop()
-                status = TrackStatus.SEARCHING
-                box = null
-                label = ""
-                note = "Looking for a ${cfg.subject.label.lowercase()}…"
-            }
-        }
-        tapRequest?.let { p ->
-            tapRequest = null
-            selectAt(bmp, runDetector(image, SubjectType.OBJECT, ""), p[0], p[1], tNs, allowAnyBox = true)
-        }
-        palmRequest?.let { p ->
-            palmRequest = null
-            selectAt(bmp, runDetector(image, SubjectType.PERSON, "person"), p[0], p[1], tNs, allowAnyBox = false)
-        }
-
-        if (cfg.gestures && frameIndex % 6L == 0L) handleGestures(image, tNs)
-
-        when (status) {
-            TrackStatus.TRACKING -> trackStep(bmp, image, tNs, detect, cfg)
-            TrackStatus.LOST -> lostStep(bmp, tNs, detect(), cfg)
-            TrackStatus.SEARCHING -> searchStep(bmp, image, tNs, detect(), cfg)
-            TrackStatus.IDLE -> if (cfg.showDetections && frameIndex % 8L == 0L) detect()
-        }
-
+        if (!workerBusy) schedule(bmp, tNs, head, thX, thY, cfg)
         if (cfg.histogram && frameIndex % 10L == 0L) histogram.value = computeHistogram(bmp)
         if (cfg.showTrackerView && frameIndex % 5L == 0L) debugFrame.value = debugCopy(bmp)
-        publish(tNs, bmp.width, bmp.height, cfg)
+        publish(tNs, bmp.width, bmp.height, head, thX, thY, cfg)
         logStats(tNs)
     }
 
-    private fun runDetector(image: MPImage, subject: SubjectType, currentLabel: String): List<Det> {
-        val d = detectors ?: return emptyList()
-        return try {
-            when {
-                subject == SubjectType.FACE || currentLabel == "face" -> d.faces(image)
-                subject == SubjectType.PERSON -> d.objects(image).filter { it.label == "person" }
-                subject == SubjectType.PET -> d.objects(image).filter { it.label in PETS }
-                else -> d.objects(image)
-            }
-        } catch (t: Throwable) {
-            // Detectors already catch and summarise model errors; this is only for anything unexpected.
-            if (detectFailures++ % 100 == 0) AppLog.w(TAG, "Detection step failed ($detectFailures)", t)
-            emptyList()
+    private fun handleRequests(cfg: AppSettings) {
+        if (disableRequest) {
+            disableRequest = false
+            stopAll(TrackStatus.IDLE, null)
         }
-    }
-
-    /** One line every 5 s while tracking is on, so a shared log shows how the tracker behaved. */
-    private fun logStats(tNs: Long) {
-        statsFrames++
-        if (!enabled && status == TrackStatus.IDLE) { lastStatsNs = tNs; statsFrames = 0; return }
-        if (lastStatsNs == 0L) lastStatsNs = tNs
-        val span = tNs - lastStatsNs
-        if (span < 5_000_000_000L) return
-        val nanoMs = nano?.takeAvgMs()?.takeIf { it >= 0 }?.let { ", nano %.0f ms".format(it) } ?: ""
-        val b = box
-        AppLog.i(
-            TAG,
-            "%s%s, %.1f fps, %s%s%s".format(
-                status, if (label.isNotEmpty()) " $label" else "", statsFrames * 1e9f / span,
-                detectors?.timings() ?: "no detectors", nanoMs,
-                if (b != null) ", box (%.2f, %.2f) %.2fx%.2f conf %.2f".format(b.cx, b.cy, b.w, b.h, conf) else "",
-            ),
-        )
-        lastStatsNs = tNs
-        statsFrames = 0
-    }
-
-    private fun trackStep(bmp: Bitmap, image: MPImage, tNs: Long, detect: () -> List<Det>, cfg: AppSettings) {
-        val nt = nano?.takeIf { it.isActive }
-        var b: NRect? = null
-        var c = 0f
-        if (nt != null) {
-            nt.update(bmp)?.let { (nb, score) -> b = nb; c = score }
+        if (enableRequest) {
+            enableRequest = false
+            if (status == TrackStatus.IDLE) startSearch(cfg)
         }
-        // The face detector is cheap, so a followed face gets re-checked twice as often.
-        val detectEvery = if (nt == null) 1L else if (label == "face") 2L else 4L
-        if (frameIndex % detectEvery == 0L || c < 0.4f || b == null) {
-            val match = associate(detect(), b ?: box, relaxed = false)
-            if (match != null) {
-                val cur = b
-                if (cur == null || c < 0.45f || match.box.iou(cur) < 0.45f) {
-                    nano?.init(bmp, match.box)
-                    b = match.box
-                    c = maxOf(c, match.score)
-                } else {
-                    b = blend(cur, match.box, 0.3f)
-                }
-                lastSeenNs = tNs
-                lastMatchNs = tNs
-            }
-            if (cfg.subject == SubjectType.PERSON && closeUpSwitch(bmp, image, tNs, match, b ?: box)) return
-        }
-        // Only for things the current detector can actually re-find (a tapped cup in Person mode can't be).
-        val redetectable = when {
-            label == "face" -> true
-            cfg.subject == SubjectType.PERSON -> label == "person"
-            cfg.subject == SubjectType.PET -> label in PETS
-            cfg.subject == SubjectType.OBJECT -> label != "object"
-            else -> false
-        }
-        if (redetectable && tNs - lastMatchNs > 3_000_000_000L) {
-            status = TrackStatus.LOST
-            lostSinceNs = tNs
-            note = "Subject lost — looking for it"
-            AppLog.d(TAG, "No $label detection for 3 s, treating it as lost (the box may have drifted)")
-            return
-        }
-        val nb = b
-        if (nb != null && c >= 0.3f) {
-            box = nb
-            conf = c
-            lastSeenNs = tNs
-            note = null
-        } else if (tNs - lastSeenNs > 600_000_000L) {
-            status = TrackStatus.LOST
-            lostSinceNs = tNs
-            note = "Subject lost — looking for it"
-            AppLog.d(TAG, "Lost the subject")
-        }
-    }
-
-    /**
-     * Person mode: hands over between body and face. A person in close-up gets their face followed (their body
-     * box fills the frame and stops moving when they move). A followed face that turned away, or on the back
-     * camera got small because they walked off, hands back to the body. Returns true if it switched.
-     */
-    private fun closeUpSwitch(bmp: Bitmap, image: MPImage, tNs: Long, match: Det?, cur: NRect?): Boolean {
-        val ref = cur ?: return false
-        if (label == "person") {
-            if (!CloseUp.isCloseUp(ref, selfieCamera)) return false
-            val face = CloseUp.faceOf(ref, runDetector(image, SubjectType.FACE, "face")) ?: return false
-            handOver(bmp, face, tNs, "Close-up: following the face")
-            return true
-        }
-        if (label != "face") return false
-        val tooFar = match != null && !selfieCamera && match.box.h < CloseUp.FAR_FACE
-        val outOfSight = match == null && tNs - lastMatchNs > 800_000_000L
-        if (!tooFar && !outOfSight) return false
-        val body = CloseUp.bodyOf(match?.box ?: ref, runDetector(image, SubjectType.PERSON, "person")) ?: return false
-        handOver(bmp, body, tNs, if (tooFar) "Further away: following the body" else "Face out of sight: following the body")
-        return true
-    }
-
-    private fun handOver(bmp: Bitmap, d: Det, tNs: Long, why: String) {
-        AppLog.i(TAG, "$why at (%.2f, %.2f) %.2fx%.2f".format(d.box.cx, d.box.cy, d.box.w, d.box.h))
-        box = d.box
-        label = d.label
-        conf = d.score
-        lastSeenNs = tNs
-        lastMatchNs = tNs
-        note = null
-        nano?.init(bmp, d.box)
-    }
-
-    private fun lostStep(bmp: Bitmap, tNs: Long, dets: List<Det>, cfg: AppSettings) {
-        val match = associate(dets, box, relaxed = true)
-        if (match != null) {
-            startTracking(bmp, match.box, if (label.isEmpty()) match.label else label, match.score, tNs)
-            return
-        }
-        if (tNs - lostSinceNs > 4_000_000_000L) {
-            if (cfg.subject == SubjectType.OBJECT || label == "object") {
-                stopTracking(TrackStatus.SEARCHING, "Lost it. Long-press the subject again.")
-            } else {
-                status = TrackStatus.SEARCHING
-                box = null
-                label = ""
-                note = "Looking for a ${cfg.subject.label.lowercase()}…"
+        if (cameraChanged) {
+            cameraChanged = false
+            if (status != TrackStatus.IDLE) {
+                resetSubject()
+                startSearch(cfg)
             }
         }
     }
 
-    private fun searchStep(bmp: Bitmap, image: MPImage, tNs: Long, dets: List<Det>, cfg: AppSettings) {
-        if (cfg.subject == SubjectType.OBJECT) return
-        val best = dets.maxByOrNull { d ->
-            val centre = 1f - hypot(d.box.cx - 0.5f, d.box.cy - 0.5f)
-            d.score + d.box.w * d.box.h * 2f + centre * 0.5f
-        }
-        // Person mode: start on the face in a close-up (always on the selfie camera, where the body may not even fit).
-        if (cfg.subject == SubjectType.PERSON && (best == null || CloseUp.isCloseUp(best.box, selfieCamera))) {
-            val faces = runDetector(image, SubjectType.FACE, "face")
-            val face = if (best != null) CloseUp.faceOf(best.box, faces)
-            else faces.filter { it.box.h >= CloseUp.MIN_FACE }.maxByOrNull { it.box.w * it.box.h }
-            if (face != null) {
-                startTracking(bmp, face.box, face.label, face.score, tNs)
-                return
-            }
-        }
-        if (best != null) startTracking(bmp, best.box, best.label, best.score, tNs)
+    private fun startSearch(cfg: AppSettings) {
+        status = TrackStatus.SEARCHING
+        note = if (cfg.subject == SubjectType.OBJECT) "Long-press the subject to track it" else "Looking for a ${cfg.subject.label.lowercase()}…"
     }
 
-    private fun selectAt(bmp: Bitmap, dets: List<Det>, x: Float, y: Float, tNs: Long, allowAnyBox: Boolean) {
-        val hit = dets.filter { it.box.contains(x, y) }.minByOrNull { it.box.w * it.box.h }
-        when {
-            hit != null -> startTracking(bmp, hit.box, hit.label, hit.score, tNs)
-            allowAnyBox -> {
-                val side = 0.22f * minOf(bmp.width, bmp.height)
-                val bw = side / bmp.width
-                val bh = side / bmp.height
-                startTracking(bmp, NRect.centered(x, y, bw, bh), "object", 0.5f, tNs)
-            }
-            else -> {
-                val near = dets.minByOrNull { hypot(it.box.cx - x, it.box.cy - y) }
-                if (near != null && hypot(near.box.cx - x, near.box.cy - y) < 0.3f) startTracking(bmp, near.box, near.label, near.score, tNs)
-            }
-        }
-    }
-
-    private fun startTracking(bmp: Bitmap, b: NRect, lbl: String, score: Float, tNs: Long) {
-        box = b
-        label = lbl
-        conf = score
-        status = TrackStatus.TRACKING
-        lastSeenNs = tNs
-        lastMatchNs = tNs
-        note = null
-        enabled = true
+    private fun resetSubject() {
+        tm.reset()
+        chosen = null
+        chosenLabel = ""
+        nano?.stop()
+        knownOthers.clear()
+        bodyGallery.clear()
+        faceGallery.clear()
+        objGallery.clear()
+        aimRel = null
+        verifyPending = false
+        mismatches = 0
+        mode = FollowMode.HOLD
+        follow.reset()
         fx.reset()
         fy.reset()
-        nano?.init(bmp, b)
-        AppLog.i(TAG, "Tracking $lbl at (%.2f, %.2f)".format(b.cx, b.cy))
     }
 
-    private fun stopTracking(next: TrackStatus, why: String?) {
+    private fun stopAll(next: TrackStatus, why: String?) {
+        resetSubject()
         status = next
-        box = null
-        label = ""
-        conf = 0f
         note = why
-        nano?.stop()
         if (next == TrackStatus.IDLE) enabled = false
     }
 
-    private fun associate(dets: List<Det>, ref: NRect?, relaxed: Boolean): Det? {
-        if (ref == null) return null
-        var best: Det? = null
-        var bestScore = 0f
-        val maxDist = if (relaxed) 0.35f else 0.18f
-        for (d in dets) {
-            if (label.isNotEmpty() && label != "object" && d.label != label) continue
-            val ratio = (d.box.h / ref.h.coerceAtLeast(1e-3f)).let { if (it < 1f) 1f / it else it }
-            if (ratio > (if (relaxed) 3f else 2f)) continue
-            val iou = d.box.iou(ref)
-            val dist = hypot(d.box.cx - ref.cx, d.box.cy - ref.cy)
-            if (iou < 0.1f && dist > maxDist) continue
-            val s = iou * 2f + (1f - dist / maxDist).coerceAtLeast(0f) + d.score * 0.3f
-            if (s > bestScore) { bestScore = s; best = d }
-        }
-        return best
+    // ---- geometry: image box ↔ world angles
+
+    private fun toWorld(b: NRect, head: FloatArray, thX: Float, thY: Float): WBox {
+        val xl = atanDeg((2f * b.l - 1f) * thX)
+        val xr = atanDeg((2f * b.r - 1f) * thX)
+        val yt = -atanDeg((2f * b.t - 1f) * thY)
+        val yb = -atanDeg((2f * b.b - 1f) * thY)
+        return WBox(head[0] + (xl + xr) / 2f, head[1] + (yt + yb) / 2f, xr - xl, yt - yb)
     }
 
-    private fun blend(a: NRect, b: NRect, k: Float) =
-        NRect(a.l + (b.l - a.l) * k, a.t + (b.t - a.t) * k, a.r + (b.r - a.r) * k, a.b + (b.b - a.b) * k)
+    private fun toImage(w: WBox, head: FloatArray, thX: Float, thY: Float): NRect {
+        val l = (tanD(w.x - w.w / 2f - head[0]) / thX + 1f) / 2f
+        val r = (tanD(w.x + w.w / 2f - head[0]) / thX + 1f) / 2f
+        val t = (-tanD(w.y + w.h / 2f - head[1]) / thY + 1f) / 2f
+        val b = (-tanD(w.y - w.h / 2f - head[1]) / thY + 1f) / 2f
+        return NRect(l, t, r, b)
+    }
 
-    private fun handleGestures(image: MPImage, tNs: Long) {
-        val ge = gestureEngine ?: return
+    private fun tanD(deg: Float) = tan(Math.toRadians(deg.coerceIn(-85f, 85f).toDouble())).toFloat()
+
+    private fun obsOf(d: Det, j: Job) = Obs(toWorld(d.box, j.head, j.thX, j.thY), d.box, d.score, d.label, j.tNs)
+
+    private fun chosenImage(head: FloatArray, thX: Float, thY: Float): NRect? =
+        tm.get(chosen)?.let { toImage(it.box(), head, thX, thY).clamp() }?.takeIf { it.w > 0.02f && it.h > 0.02f }
+
+    private fun gallery() = when (kind) {
+        Kind.PERSON -> bodyGallery
+        Kind.FACE -> faceGallery
+        else -> objGallery
+    }
+
+    // ---- NanoTrack: the chosen subject, every frame
+
+    private fun initNano(bmp: Bitmap, head: FloatArray, thX: Float, thY: Float) {
+        pendingNanoInit = false
+        val b = chosenImage(head, thX, thY)
+        if (b == null) nano?.stop() else nano?.init(bmp, b)
+    }
+
+    private fun nanoStep(bmp: Bitmap, tNs: Long, head: FloatArray, thX: Float, thY: Float) {
+        val t = tm.get(chosen) ?: return
+        val n = nano?.takeIf { it.isActive } ?: return
+        val (nb, score) = n.update(bmp) ?: return
+        // While someone overlaps the subject (or we're checking who it is), NanoTrack may be on the wrong person.
+        if (score < 0.35f || tNs < contestUntilNs || verifyPending) return
+        val o = Obs(toWorld(nb, head, thX, thY), nb, score, t.label, tNs)
+        t.correct(o, TrackManager.trackerNoise(o.box), 0.15f)
+        lastNanoNs = tNs
+        nanoBox = o.box
+    }
+
+    private fun updateMode(tNs: Long) {
+        val confirm = when {
+            chosenLabel == "object" -> 2_000_000_000L
+            kind == Kind.FACE -> 800_000_000L
+            else -> 1_500_000_000L
+        }
+        // NanoTrack sightings only count while the detector (or a fingerprint check) keeps confirming them:
+        // on its own it can slide onto the background.
+        val seen = if (!verifyPending && tNs - lastDetNs <= confirm) max(lastDetNs, lastNanoNs) else lastDetNs
+        val m = follow.mode(tNs, seen)
+        if (m != mode) {
+            when (m) {
+                FollowMode.FOLLOW -> AppLog.i(TAG, "Following #$chosen")
+                FollowMode.COAST -> AppLog.i(TAG, "#$chosen out of sight: coasting at its last speed")
+                FollowMode.HOLD -> {
+                    holdSinceNs = tNs
+                    follow.reset()
+                    AppLog.i(TAG, "Holding still, looking for #$chosen (${gallery().size} views in its gallery)")
+                }
+            }
+            mode = m
+        }
+        status = if (m == FollowMode.HOLD) TrackStatus.LOST else TrackStatus.TRACKING
+        note = if (m == FollowMode.HOLD) "Lost sight: holding still and looking" else null
+        if (m == FollowMode.HOLD && chosenLabel == "object" && tNs - holdSinceNs > 8_000_000_000L) {
+            stopAll(TrackStatus.SEARCHING, "Lost it. Long-press the subject again.")
+        }
+    }
+
+    // ---- results from the worker
+
+    private fun onResult(r: Result, cfg: AppSettings) {
+        val j = r.job
+        if (j.tap != null || j.palm != null) {
+            select(r, cfg)
+            return
+        }
+        rememberDisplay(r)
+        if (status == TrackStatus.IDLE) return
+        if (status == TrackStatus.SEARCHING) {
+            search(r, cfg)
+            return
+        }
+        val id = chosen ?: return
+        var matched: Obs? = null
+        val dets = detsFor(kind, r)
+        if (dets != null) {
+            val res = tm.step(dets.map { obsOf(it, j) }, j.tNs, protect = id)
+            if (res.contested) {
+                if (j.tNs > contestUntilNs) AppLog.i(TAG, "Someone overlaps #$id: keeping to its path until they part")
+                contestUntilNs = j.tNs + 500_000_000L
+                verifyPending = true
+            }
+            matched = res.matched[id]
+            matched?.let { m ->
+                if (verifyPending || (lastDetNs > 0 && j.tNs - lastDetNs > 700_000_000L)) {
+                    // Back after a gap or an overlap: make sure it's really them before trusting it.
+                    if (!verifyPending) AppLog.d(TAG, "#$id seen again after %.1f s: checking it's them".format((j.tNs - lastDetNs) / 1e9f))
+                    verifyPending = true
+                } else {
+                    lastDetNs = max(lastDetNs, j.tNs)
+                    val nb = nanoBox
+                    val dt = (lastNanoNs - m.tNs) / 1e9f
+                    val t = tm.get(id)
+                    if (nb != null && t != null && lastNanoNs > m.tNs) {
+                        val ahead = WBox(m.box.x + t.kx.v * dt, m.box.y + t.ky.v * dt, m.box.w, m.box.h)
+                        if (ahead.iou(nb) < 0.3f) pendingNanoInit = true // NanoTrack slid off: restart it on the detection
+                    }
+                    if (mode == FollowMode.FOLLOW && !res.contested) res.matched.keys.filter { it != id }.forEach { knownOthers += it }
+                }
+            }
+        }
+        if (kind == Kind.PERSON) linkAim(r, matched)
+        onPrints(r)
+        if (cfg.subject == SubjectType.PERSON) closeUp(r, matched)
+    }
+
+    private fun detsFor(k: Kind, r: Result): List<Det>? = when (k) {
+        Kind.PERSON -> r.objects?.filter { it.label == "person" }
+        Kind.FACE -> r.faces
+        Kind.PET -> r.objects?.filter { it.label in PETS }
+        Kind.OBJECT -> r.objects
+    }
+
+    private fun rememberDisplay(r: Result) {
+        val d = r.objects ?: r.faces ?: return
+        displayDets = d.filter { it.score >= 0.5f }
+        displayDetsNs = r.job.tNs
+    }
+
+    /** Where to aim inside the body: the eyes of the face in its upper part, else the head from the pose. */
+    private fun linkAim(r: Result, matched: Obs?) {
+        val j = r.job
+        val body = matched?.takeIf { it.tNs == j.tNs }?.img
+        if (body != null && body.w > 0.02f && body.h > 0.02f) {
+            val face = r.faces?.let { CloseUp.faceOf(body, it) }
+            if (face != null) {
+                val ex = face.box.cx
+                val ey = face.box.t + 0.4f * face.box.h
+                aimRel = floatArrayOf(((ex - body.l) / body.w).coerceIn(0f, 1f), ((ey - body.t) / body.h).coerceIn(0f, 1f))
+                aimRelNs = j.tNs
+                return
+            }
+        }
+        val hp = r.head ?: return
+        val pb = j.poseBox ?: return
+        if (j.tNs - aimRelNs < 600_000_000L) return // a face link is fresher
+        aimRel = floatArrayOf(((hp[0] - pb.l) / pb.w).coerceIn(0f, 1f), ((hp[1] - pb.t) / pb.h).coerceIn(0f, 1f))
+        aimRelNs = j.tNs
+    }
+
+    // ---- fingerprints
+
+    private fun onPrints(r: Result) {
+        if (r.prints.isEmpty()) return
+        val g = gallery()
+        val cands = ArrayList<FollowLogic.Candidate>()
+        for ((c, fp) in r.prints) {
+            val s = g.best(fp)
+            when (c.purpose) {
+                Purpose.GALLERY -> if (c.id == chosen && (g.size < 2 || s >= 0.45f) && g.add(fp)) {
+                    AppLog.d(TAG, "Gallery #${c.id}: ${g.size} views (this one matched %.2f)".format(s))
+                }
+                Purpose.CHECK -> if (c.id == chosen) check(s, r.job.tNs, g.size)
+                Purpose.CANDIDATE -> cands += FollowLogic.Candidate(c.id, s)
+            }
+        }
+        if (cands.isNotEmpty() && mode == FollowMode.HOLD) reacquire(cands, r.job.tNs)
+    }
+
+    private fun check(s: Float, tNs: Long, gallerySize: Int) {
+        val ok = gallerySize == 0 || s >= KEEP_MATCH
+        if (verifyPending) {
+            verifyPending = false
+            if (ok) {
+                lastDetNs = tNs
+                mismatches = 0
+                pendingNanoInit = true
+                AppLog.i(TAG, "Checked: it's still #$chosen (match %.2f)".format(s))
+            } else {
+                AppLog.i(TAG, "That isn't #$chosen (match %.2f): holding and looking".format(s))
+                loseIdentity()
+            }
+            return
+        }
+        if (ok) {
+            mismatches = 0
+            if (chosenLabel == "object") lastDetNs = tNs // tapped things: the fingerprint is the only confirmation
+        } else if (++mismatches >= 2) {
+            AppLog.i(TAG, "#$chosen stopped looking like the subject (match %.2f): holding and looking".format(s))
+            loseIdentity()
+        }
+    }
+
+    /** The chosen track is probably someone (or something) else now: hold, and let the gallery find them. */
+    private fun loseIdentity() {
+        lastDetNs = 0L
+        lastNanoNs = 0L
+        mismatches = 0
+        nano?.stop()
+    }
+
+    private fun reacquire(cands: List<FollowLogic.Candidate>, tNs: Long) {
+        val inView = tm.tracks.count { it.confirmed && it.missed == 0 && cands.none { c -> c.id == it.id } }
+        val pick = follow.reacquire(cands, others = inView)
+        if (pick == null) {
+            if (tNs - lastLookLogNs > 2_000_000_000L) {
+                lastLookLogNs = tNs
+                AppLog.d(TAG, "Looking for #$chosen: " + cands.joinToString { "#%d %.2f".format(it.id, it.score) })
+            }
+            return
+        }
+        val t = tm.get(pick) ?: return
+        val s = cands.first { it.id == pick }.score
+        val next = cands.filter { it.id != pick }.maxOfOrNull { it.score } ?: 0f
+        AppLog.i(
+            TAG,
+            "Found #$chosen again as #$pick after %.1f s (match %.2f, next best %.2f)".format((tNs - holdSinceNs) / 1e9f, s, next),
+        )
+        chosen = pick
+        chosenLabel = t.label
+        lastDetNs = tNs
+        verifyPending = false
+        mismatches = 0
+        pendingNanoInit = true
+        knownOthers.remove(pick)
+    }
+
+    // ---- close-ups: body ↔ face (person mode)
+
+    private fun closeUp(r: Result, matched: Obs?) {
+        val j = r.job
+        val id = chosen ?: return
+        val t = tm.get(id) ?: return
+        if (kind == Kind.PERSON) {
+            val faces = r.faces ?: return
+            val body = matched?.takeIf { it.tNs == j.tNs && !verifyPending }?.img ?: return
+            if (!CloseUp.isCloseUp(body, selfieCamera)) return
+            val face = CloseUp.faceOf(body, faces) ?: return
+            switchKind(Kind.FACE, face, j, "Close-up: following the face")
+        } else if (kind == Kind.FACE) {
+            val people = r.objects?.filter { it.label == "person" && it.score >= 0.5f } ?: return
+            val tooFar = !selfieCamera && matched != null && matched.img.h < CloseUp.FAR_FACE
+            val outOfSight = j.tNs - lastDetNs > 800_000_000L
+            if (!tooFar && !outOfSight) return
+            val faceImg = matched?.img ?: toImage(t.box(), j.head, j.thX, j.thY)
+            val body = CloseUp.bodyOf(faceImg, people) ?: return
+            switchKind(Kind.PERSON, body, j, if (tooFar) "Further away: following the body" else "Face out of sight: following the body")
+        }
+    }
+
+    private fun switchKind(k: Kind, d: Det, j: Job, why: String) {
+        tm.reset()
+        knownOthers.clear()
+        val t = tm.create(obsOf(d, j))
+        chosen = t.id
+        chosenLabel = d.label
+        kind = k
+        lastDetNs = j.tNs
+        verifyPending = false
+        mismatches = 0
+        pendingNanoInit = true
+        aimRel = null
+        lastGalleryNs = 0L
+        AppLog.i(TAG, "$why (#${t.id})")
+    }
+
+    // ---- starting
+
+    private fun search(r: Result, cfg: AppSettings) {
+        val j = r.job
+        fun rank(d: Det): Float {
+            val centre = 1f - hypot(d.box.cx - 0.5f, d.box.cy - 0.5f)
+            return d.score + d.box.w * d.box.h * 2f + centre * 0.5f
+        }
+        when (cfg.subject) {
+            SubjectType.OBJECT -> Unit
+            SubjectType.FACE -> r.faces?.maxByOrNull { rank(it) }?.let { start(Kind.FACE, it, j) }
+            SubjectType.PET -> r.objects?.filter { it.label in PETS && it.score >= 0.5f }?.maxByOrNull { rank(it) }?.let { start(Kind.PET, it, j) }
+            SubjectType.PERSON -> {
+                val best = r.objects?.filter { it.label == "person" && it.score >= 0.5f }?.maxByOrNull { rank(it) }
+                // Start on the face in a close-up (always on the selfie camera, where the body may not even fit).
+                if (best == null || CloseUp.isCloseUp(best.box, selfieCamera)) {
+                    val faces = r.faces.orEmpty()
+                    val face = if (best != null) CloseUp.faceOf(best.box, faces)
+                    else faces.filter { it.box.h >= CloseUp.MIN_FACE }.maxByOrNull { it.box.w * it.box.h }
+                    if (face != null) {
+                        start(Kind.FACE, face, j)
+                        return
+                    }
+                }
+                if (best != null) start(Kind.PERSON, best, j)
+            }
+        }
+    }
+
+    private fun select(r: Result, cfg: AppSettings) {
+        val j = r.job
+        val p = j.tap ?: j.palm ?: return
+        val dets = if (j.palm != null) r.objects.orEmpty().filter { it.label == "person" } else r.objects.orEmpty()
+        val hit = dets.filter { it.box.contains(p[0], p[1]) && it.score >= 0.4f }.minByOrNull { it.box.w * it.box.h }
+        when {
+            hit != null -> start(kindFor(hit.label), hit, j)
+            j.palm != null -> {
+                val near = dets.minByOrNull { hypot(it.box.cx - p[0], it.box.cy - p[1]) }
+                if (near != null && hypot(near.box.cx - p[0], near.box.cy - p[1]) < 0.3f) start(Kind.PERSON, near, j)
+            }
+            else -> {
+                val side = 0.22f * minOf(j.w, j.h)
+                start(Kind.OBJECT, Det(NRect.centered(p[0], p[1], side / j.w, side / j.h), "object", 0.5f), j)
+            }
+        }
+        if (status == TrackStatus.IDLE) startSearch(cfg)
+    }
+
+    private fun kindFor(label: String) = when {
+        label == "person" -> Kind.PERSON
+        label == "face" -> Kind.FACE
+        label in PETS -> Kind.PET
+        else -> Kind.OBJECT
+    }
+
+    private fun start(k: Kind, d: Det, j: Job) {
+        resetSubject()
+        kind = k
+        val t = tm.create(obsOf(d, j))
+        chosen = t.id
+        chosenLabel = d.label
+        status = TrackStatus.TRACKING
+        mode = FollowMode.FOLLOW
+        lastDetNs = j.tNs
+        lastNanoNs = 0L
+        lastGalleryNs = 0L
+        pendingNanoInit = true
+        note = null
+        enabled = true
+        AppLog.i(TAG, "Tracking ${d.label} #${t.id} at (%.2f, %.2f) %.2fx%.2f".format(d.box.cx, d.box.cy, d.box.w, d.box.h))
+    }
+
+    // ---- what the worker should do next
+
+    private fun schedule(bmp: Bitmap, tNs: Long, head: FloatArray, thX: Float, thY: Float, cfg: AppSettings) {
+        val rates = ThermalPolicy.rates(thermalLevel())
+        val tap = tapRequest
+        val palm = palmRequest
+        val searching = status == TrackStatus.SEARCHING
+        val active = status == TrackStatus.TRACKING || status == TrackStatus.LOST
+        val idle = status == TrackStatus.IDLE
+        val detectGap = if (idle) 500_000_000L else rates.detectMs * 1_000_000L
+        val dueDetect = tNs - lastJobNs >= detectGap && (searching || active || (idle && cfg.showDetections))
+        val dueGestures = cfg.gestures && rates.gestureMs >= 0 && tNs - lastGestureNs >= rates.gestureMs * 1_000_000L
+
+        var objects = tap != null || palm != null
+        var faces = false
+        if (dueDetect) when {
+            searching -> {
+                objects = objects || cfg.subject != SubjectType.FACE
+                faces = cfg.subject == SubjectType.PERSON || cfg.subject == SubjectType.FACE
+            }
+            active -> when (kind) {
+                Kind.PERSON -> { objects = true; faces = true }
+                Kind.FACE -> {
+                    faces = true
+                    // Look for the body now and then (for when the face turns away or they step back).
+                    val gap = if (tNs - lastDetNs > 500_000_000L) 300_000_000L else 1_000_000_000L
+                    if (cfg.subject == SubjectType.PERSON && tNs - lastPersonsNs >= gap) {
+                        objects = true
+                        lastPersonsNs = tNs
+                    }
+                }
+                Kind.PET, Kind.OBJECT -> objects = true
+            }
+            else -> objects = true
+        }
+        val crops = if (active) cropsFor(tNs, head, thX, thY, rates) else emptyList()
+        val poseBox = if (active && kind == Kind.PERSON && mode == FollowMode.FOLLOW && canPose && rates.poseMs >= 0 &&
+            tNs - lastPoseNs >= rates.poseMs * 1_000_000L && tNs - aimRelNs > 600_000_000L
+        ) chosenImage(head, thX, thY)?.also { lastPoseNs = tNs } else null
+        if (!objects && !faces && crops.isEmpty() && poseBox == null && !dueGestures) return
+
+        if (tap != null) tapRequest = null
+        if (palm != null) palmRequest = null
+        if (objects || faces) lastJobNs = tNs
+        if (dueGestures) lastGestureNs = tNs
+        val wb = workBitmap?.takeIf { it.width == bmp.width && it.height == bmp.height }
+            ?: Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888).also { workBitmap = it }
+        Canvas(wb).drawBitmap(bmp, 0f, 0f, null)
+        val job = Job(
+            tNs, head, thX, thY, bmp.width, bmp.height, objects, faces, !selfieCamera, crops, poseBox,
+            dueGestures, tap, palm, cfg.detectorGpu, kind == Kind.PERSON,
+        )
+        workerBusy = true
+        worker.execute { runJob(job, wb) }
+    }
+
+    /** Fingerprint crops: views for the gallery, a check that the chosen one is still them, and candidates. */
+    private fun cropsFor(tNs: Long, head: FloatArray, thX: Float, thY: Float, rates: ThermalPolicy.Rates): List<Crop> {
+        val id = chosen ?: return emptyList()
+        val out = ArrayList<Crop>()
+        val img = chosenImage(head, thX, thY)
+        val checkEvery = if (chosenLabel == "object") 700_000_000L else 1_500_000_000L
+        if (img != null) {
+            val clean = tm.get(id)?.let { t -> tm.tracks.none { it.id != id && it.confirmed && it.box().iou(t.box()) > 0.05f } } ?: false
+            when {
+                verifyPending || (mode != FollowMode.HOLD && tNs - lastCheckNs >= checkEvery) -> {
+                    out += Crop(id, img, Purpose.CHECK)
+                    lastCheckNs = tNs
+                }
+                mode == FollowMode.FOLLOW && clean && tNs >= contestUntilNs && tNs - lastGalleryNs >= rates.embedMs * 1_000_000L -> {
+                    out += Crop(id, img, Purpose.GALLERY)
+                    lastGalleryNs = tNs
+                }
+            }
+        }
+        if (mode == FollowMode.HOLD && tNs - lastCandNs >= max(rates.embedMs / 2, 400L) * 1_000_000L) {
+            lastCandNs = tNs
+            val last = tm.get(id)?.box()
+            tm.tracks
+                .filter { it.confirmed && it.missed == 0 && it.id !in knownOthers && (chosenLabel == "object" || it.label == chosenLabel) }
+                .sortedBy { c -> last?.let { c.box().distance(it) } ?: 0f }
+                .take(3)
+                .forEach { c ->
+                    val b = toImage(c.box(), head, thX, thY).clamp()
+                    if (b.w > 0.02f && b.h > 0.02f) out += Crop(c.id, b, Purpose.CANDIDATE)
+                }
+        }
+        return out
+    }
+
+    // ---------------------------------------------------------------- worker thread
+
+    private fun runJob(j: Job, bmp: Bitmap) {
+        try {
+            val d = ensureDetectors(j.gpu)
+            val image = BitmapImageBuilder(bmp).build()
+            val objects = if (j.objects) d.objects(image) else null
+            val faces = if (j.faces) d.faces(image, far = j.farFaces) else null
+            val prints = if (j.crops.isEmpty()) emptyList() else {
+                val px = IntArray(bmp.width * bmp.height)
+                bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                j.crops.map { c -> c to fingerprint(d, image, px, bmp.width, bmp.height, c.box, j.bodyPrint && c.box.h > c.box.w * 0.8f) }
+            }
+            val head = j.poseBox?.let { poseHead(d, bmp, it) }
+            if (j.gestures) gestureStep(image, j.tNs)
+            if (j.tNs - lastTimingNs > 5_000_000_000L) {
+                lastTimingNs = j.tNs
+                workerTimings = d.timings()
+                workerStatus = d.status
+            }
+            results.add(Result(j, objects, faces, prints, head))
+        } catch (t: Throwable) {
+            AppLog.e(TAG, "Worker step failed", t)
+        } finally {
+            workerBusy = false
+        }
+    }
+
+    private fun ensureDetectors(gpu: Boolean): Detectors {
+        val cur = detectors
+        if (cur != null && detectorsGpu == gpu) return cur
+        cur?.close()
+        return Detectors(context, gpu).also {
+            detectors = it
+            detectorsGpu = gpu
+            canPose = it.canPose
+            workerStatus = it.status
+        }
+    }
+
+    private fun fingerprint(d: Detectors, image: MPImage, px: IntArray, w: Int, h: Int, b: NRect, body: Boolean): Fingerprint {
+        val emb = d.embed(image, b)
+        val hist = if (body) {
+            // Clothes: the top and bottom half separately, leaving out the edges (background).
+            val x0 = ((b.l + 0.2f * b.w) * w).toInt()
+            val x1 = ((b.r - 0.2f * b.w) * w).toInt()
+            Appearance.join(
+                Appearance.histogram(px, w, x0, ((b.t + 0.12f * b.h) * h).toInt(), x1, ((b.t + 0.5f * b.h) * h).toInt()),
+                Appearance.histogram(px, w, x0, ((b.t + 0.5f * b.h) * h).toInt(), x1, ((b.t + 0.9f * b.h) * h).toInt()),
+            )
+        } else {
+            Appearance.histogram(
+                px, w,
+                ((b.l + 0.1f * b.w) * w).toInt(), ((b.t + 0.1f * b.h) * h).toInt(),
+                ((b.r - 0.1f * b.w) * w).toInt(), ((b.b - 0.1f * b.h) * h).toInt(),
+            )
+        }
+        return Fingerprint(emb, hist)
+    }
+
+    /** Head position (normalised, whole frame) from the pose model run on a crop around the body. */
+    private fun poseHead(d: Detectors, bmp: Bitmap, pb: NRect): FloatArray? {
+        val m = 0.1f
+        val l = ((pb.l - m * pb.w).coerceIn(0f, 1f) * bmp.width).toInt()
+        val t = ((pb.t - m * pb.h).coerceIn(0f, 1f) * bmp.height).toInt()
+        val r = ((pb.r + m * pb.w).coerceIn(0f, 1f) * bmp.width).toInt()
+        val b = ((pb.b + m * pb.h).coerceIn(0f, 1f) * bmp.height).toInt()
+        if (r - l < 24 || b - t < 24) return null
+        val crop = Bitmap.createBitmap(bmp, l, t, r - l, b - t)
+        val hp = d.head(BitmapImageBuilder(crop).build()) ?: return null
+        return floatArrayOf((l + hp[0] * (r - l)) / bmp.width, (t + hp[1] * (b - t)) / bmp.height)
+    }
+
+    private fun gestureStep(image: MPImage, tNs: Long) {
+        val ge = gestureEngine ?: GestureEngine(context).also { gestureEngine = it }
         val hands = try { ge.recognize(image) } catch (t: Throwable) { emptyList() }
         val top = hands.maxByOrNull { it.score }
         val name = if (top != null && top.score > 0.6f) top.gesture else "None"
@@ -446,31 +803,96 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         }
     }
 
-    private fun publish(tNs: Long, w: Int, h: Int, cfg: AppSettings) {
-        val b = box
+    // ---------------------------------------------------------------- output (tracker thread)
+
+    private fun publish(tNs: Long, w: Int, h: Int, head: FloatArray, thX: Float, thY: Float, cfg: AppSettings) {
+        val t = tm.get(chosen)
+        var box: NRect? = null
         var ax = 0.5f
         var ay = 0.5f
-        if (b != null) {
-            val rawX = if (label == "person") CloseUp.personAimX(b) else b.cx
-            val rawY = if (label == "person") b.t + 0.22f * b.h else b.cy
+        var vx = 0f
+        var vy = 0f
+        var conf = 0f
+        val active = status == TrackStatus.TRACKING || status == TrackStatus.LOST
+        if (t != null && active) {
+            t.predictTo(tNs)
+            val b = toImage(t.box(), head, thX, thY)
+            val c = b.clamp()
+            box = c
+            val rel = aimRel?.takeIf { kind == Kind.PERSON && tNs - aimRelNs < 1_000_000_000L }
+            val rawX = when {
+                rel != null -> b.l + rel[0] * b.w
+                kind == Kind.PERSON -> CloseUp.personAimX(c)
+                else -> b.cx
+            }
+            val rawY = when {
+                rel != null -> b.t + rel[1] * b.h
+                kind == Kind.PERSON -> b.t + 0.22f * b.h
+                kind == Kind.FACE -> b.t + 0.4f * b.h // the eyes
+                else -> b.cy
+            }
             ax = fx.filter(rawX, tNs)
             ay = fy.filter(rawY, tNs)
+            vx = t.kx.v
+            vy = t.ky.v
+            conf = t.last.score
         }
-        val showDets = cfg.showDetections && tNs - lastDetsNs < 1_000_000_000L
+        val shown = when {
+            !cfg.showDetections -> emptyList()
+            t != null && active -> tm.tracks.filter { it.id != t.id && it.confirmed && it.missed <= 1 }
+                .map { Det(toImage(it.box(), head, thX, thY).clamp(), it.label, it.last.score) }
+            tNs - displayDetsNs < 1_000_000_000L -> displayDets
+            else -> emptyList()
+        }
+        modelStatus.value = "$workerStatus · ${if (nano == null) "NanoTrack unavailable" else "NanoTrack ready"}"
         _state.value = TargetState(
             status = status,
-            box = b,
+            box = box,
             aimX = ax,
             aimY = ay,
             confidence = conf,
-            label = label,
+            label = if (t != null && active) chosenLabel else "",
             frameNanos = tNs,
             frameW = w,
             frameH = h,
             fps = fps,
-            detections = if (showDets) lastDets else emptyList(),
+            detections = shown,
             note = note,
+            follow = if (t != null && active) mode else FollowMode.HOLD,
+            vx = vx,
+            vy = vy,
+            id = if (t != null && active) t.id else 0,
         )
+    }
+
+    /** One line every 5 s while tracking is on, so a shared log shows how the tracker behaved. */
+    private fun logStats(tNs: Long) {
+        statsFrames++
+        if (!enabled && status == TrackStatus.IDLE) {
+            lastStatsNs = tNs
+            statsFrames = 0
+            statsResults = 0
+            return
+        }
+        if (lastStatsNs == 0L) lastStatsNs = tNs
+        val span = tNs - lastStatsNs
+        if (span < 5_000_000_000L) return
+        val nanoMs = nano?.takeAvgMs()?.takeIf { it >= 0 }?.let { ", nano %.0f ms".format(it) } ?: ""
+        val t = tm.get(chosen)
+        val s = _state.value
+        val what = if (t != null) "$mode ${chosenLabel.ifEmpty { "subject" }} #${t.id}" else status.toString()
+        val others = tm.tracks.count { it.id != chosen && it.confirmed }
+        AppLog.i(
+            TAG,
+            "%s, %.1f fps, worker %.1f/s: %s%s, %d other%s, gallery %d, heat %d%s".format(
+                what, statsFrames * 1e9f / span, statsResults * 1e9f / span, workerTimings.ifEmpty { "starting" }, nanoMs,
+                others, if (others == 1) "" else "s", gallery().size, thermalLevel(),
+                if (s.box != null) ", box (%.2f, %.2f) %.2fx%.2f, moving %+.0f/%+.0f °/s".format(s.box.cx, s.box.cy, s.box.w, s.box.h, s.vx, s.vy) else "",
+            ),
+        )
+        lastStatsNs = tNs
+        statsFrames = 0
+        statsResults = 0
     }
 
     private fun updateFps(tNs: Long) {
@@ -506,15 +928,18 @@ class SubjectTracker(private val context: Context, private val settings: Setting
     }
 
     fun release() {
-        exec.execute {
+        worker.execute {
             detectors?.close()
             gestureEngine?.close()
         }
+        worker.shutdown()
         exec.shutdown()
     }
 
     companion object {
         private const val TAG = "Tracker"
+        /** A fingerprint check this good (0..1) means "still them". */
+        private const val KEEP_MATCH = 0.45f
         val PETS = setOf("cat", "dog", "bird", "horse", "sheep", "cow")
     }
 }

@@ -15,8 +15,8 @@ android {
         applicationId = "com.lochan.omtracker"
         minSdk = 29
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.3.4"
+        versionCode = 9
+        versionName = "0.4.0"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
@@ -98,21 +98,34 @@ val mediapipeModels = mapOf(
         "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/latest/gesture_recognizer.task",
 )
 
+// Extras: the app works without them (each feature switches itself off), so a failed download only warns.
+val optionalModels = mapOf(
+    "blaze_face_full_range.tflite" to
+        "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_full_range/float16/latest/blaze_face_full_range.tflite",
+    "mobilenet_v3_small.tflite" to
+        "https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_small/float32/latest/mobilenet_v3_small.tflite",
+    "pose_landmarker_lite.task" to
+        "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task",
+    "efficientdet_lite0_fp16.tflite" to
+        "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/latest/efficientdet_lite0.tflite",
+)
+
 val downloadModels = tasks.register("downloadModels") {
     val dir = file("src/main/assets/models")
     doLast {
         dir.mkdirs()
-        val strict = System.getenv("CI") == "true"
-        mediapipeModels.forEach { (name, url) ->
+        val ci = System.getenv("CI") == "true"
+        (mediapipeModels.map { Triple(it.key, it.value, true) } + optionalModels.map { Triple(it.key, it.value, false) }).forEach { (name, url, required) ->
             val target = File(dir, name)
             if (target.exists() && target.length() > 0) return@forEach
             try {
                 logger.lifecycle("Downloading model $name")
                 URI(url).toURL().openStream().use { input -> target.outputStream().use { input.copyTo(it) } }
+                logger.lifecycle("Downloaded model $name (${target.length() / 1024} KB)")
             } catch (e: Exception) {
                 target.delete()
-                if (strict) throw GradleException("Could not download $name from $url", e)
-                logger.warn("Could not download $name ($e). Tracking stays off until it is in app/src/main/assets/models/.")
+                if (ci && required) throw GradleException("Could not download $name from $url", e)
+                logger.warn("MODEL MISSING: could not download $name ($e). That feature stays off.")
             }
         }
     }

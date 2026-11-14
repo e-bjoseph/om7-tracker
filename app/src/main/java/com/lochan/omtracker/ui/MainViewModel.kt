@@ -27,16 +27,20 @@ import com.lochan.omtracker.control.JoystickSource
 import com.lochan.omtracker.control.ScriptSource
 import com.lochan.omtracker.control.TrackingController
 import com.lochan.omtracker.core.AppLog
+import com.lochan.omtracker.core.ThermalWatch
 import com.lochan.omtracker.core.AppSettings
 import com.lochan.omtracker.core.SubjectType
 import com.lochan.omtracker.gimbal.Attitude
 import com.lochan.omtracker.gimbal.Candidate
 import com.lochan.omtracker.gimbal.GimbalButton
 import com.lochan.omtracker.gimbal.GimbalCmd
+import com.lochan.omtracker.gimbal.GimbalController
 import com.lochan.omtracker.gimbal.StatusPush
 import com.lochan.omtracker.gimbal.parseHex
 import com.lochan.omtracker.tracking.GestureEvent
 import com.lochan.omtracker.tracking.SubjectTracker
+import com.lochan.omtracker.tracking.FollowMode
+import com.lochan.omtracker.tracking.NRect
 import com.lochan.omtracker.tracking.TrackStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,6 +74,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val script = ScriptSource()
     val trackingCtl = TrackingController(tracker, gimbal, settings) { engine.tanHalfLong() }
     private val dolly = DollyZoom(engine)
+    val thermal = ThermalWatch(app)
+
+    /** Holds the gimbal still for a moment before a photo (beats tracking and scripts, loses to the joystick). */
+    private val photoHold = object : GimbalController.SpeedSource {
+        override val name = "photo"
+        override val priority = 60
+        @Volatile var on = false
+        override fun speed(nowNs: Long): FloatArray? = if (on) floatArrayOf(0f, 0f) else null
+    }
 
     data class LearnState(val button: GimbalButton, val phase: String, val candidates: List<Candidate> = emptyList(), val running: Boolean = true)
 
@@ -100,9 +113,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         engine.processor.analysisSink = tracker
+        tracker.headingAt = { t -> gimbal.headingAt(t) }
+        tracker.tanHalfLong = { engine.tanHalfLong() }
+        tracker.thermalLevel = { thermal.level }
         gimbal.addSource(trackingCtl)
         gimbal.addSource(joystick)
         gimbal.addSource(script)
+        gimbal.addSource(photoHold)
         link.onReady = { addr -> settings.update { it.copy(lastDevice = addr) } }
         trackingCtl.onRunaway = { reason ->
             tracker.setEnabled(false)
@@ -120,13 +137,64 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (s == TrackStatus.LOST) AppLog.d("UI", "Tracking lost")
             }
         }
+        viewModelScope.launch { watchHeat() }
+        viewModelScope.launch { meterOnSubject() }
         autoConnect()
+    }
+
+    /** Heat: checked every 5 s; logged when the level changes, and every 10 s while tracking or recording. */
+    private suspend fun watchHeat() {
+        var lastLog = 0L
+        while (true) {
+            val changed = thermal.poll()
+            val now = SystemClock.uptimeMillis()
+            val busy = tracker.enabled || engine.state.value.recording
+            if (changed || (busy && now - lastLog >= 10_000)) {
+                AppLog.i("Heat", thermal.describe())
+                lastLog = now
+            }
+            delay(5_000)
+        }
+    }
+
+    /**
+     * Keeps focus and exposure on the subject while tracking: its face (or the top of its body box), updated at
+     * most twice a second and only when it moved. Back to the camera's own choice when tracking stops.
+     */
+    private suspend fun meterOnSubject() {
+        var last: NRect? = null
+        var offSince = 0L
+        while (true) {
+            delay(500)
+            val t = tracker.state.value
+            val b = t.box
+            val region = if (tracker.enabled && t.status == TrackStatus.TRACKING && t.follow == FollowMode.FOLLOW && b != null) {
+                if (t.label == "face") b else NRect(b.l + 0.15f * b.w, b.t, b.r - 0.15f * b.w, b.t + 0.45f * b.h).clamp()
+            } else null
+            if (region == null) {
+                if (last != null && SystemClock.uptimeMillis() - offSince > 1_000) {
+                    engine.meterSubject(null)
+                    last = null
+                }
+                if (offSince == 0L) offSince = SystemClock.uptimeMillis()
+                continue
+            }
+            offSince = 0L
+            val l = last
+            val moved = l == null || kotlin.math.abs(region.cx - l.cx) > 0.04f || kotlin.math.abs(region.cy - l.cy) > 0.04f ||
+                kotlin.math.abs(region.h - l.h) > 0.2f * l.h
+            if (moved) {
+                engine.meterSubject(region)
+                last = region
+            }
+        }
     }
 
     // ---------------------------------------------------------------- camera
 
     fun bindCamera(owner: LifecycleOwner, pv: PreviewView) {
         previewRef = WeakReference(pv)
+        engine.meterSubject(null)
         gimbal.frontCamera = _ui.value.lensFacing == CameraSelector.LENS_FACING_FRONT
         tracker.selfieCamera = gimbal.frontCamera
         engine.bind(owner, pv, _ui.value.mode, _ui.value.lensFacing)
@@ -155,7 +223,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         val cs = engine.state.value
         when (val m = _ui.value.mode) {
-            CaptureMode.PHOTO -> withCountdown(settings.value.countdownS) { engine.takePhoto() }
+            CaptureMode.PHOTO -> withCountdown(settings.value.countdownS) { takePhotoSteady() }
             CaptureMode.PANO -> if (automationJob?.isActive == true) cancelAutomation("Pano stopped") else withCountdown(settings.value.countdownS) { startPano() }
             CaptureMode.VIDEO, CaptureMode.DYNAMIC_ZOOM ->
                 if (cs.recording) stopRecording() else withCountdown(settings.value.countdownS) { startVideo() }
@@ -300,7 +368,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         toast("Tracking this subject")
     }
 
-    fun setFraming(x: Float, y: Float) = settings.update { it.copy(framingX = x.coerceIn(0.1f, 0.9f), framingY = y.coerceIn(0.1f, 0.9f)) }
+    /** While a face is followed, this sets where the eyes go (selfie framing); otherwise the body's spot. */
+    fun setFraming(x: Float, y: Float) = settings.update {
+        if (tracker.state.value.label == "face") it.copy(framingX = x.coerceIn(0.1f, 0.9f), faceFramingY = y.coerceIn(0.1f, 0.9f))
+        else it.copy(framingX = x.coerceIn(0.1f, 0.9f), framingY = y.coerceIn(0.1f, 0.9f))
+    }
+
+    /** While tracking: hold the gimbal still for a moment (sharper), then shoot with focus on the subject. */
+    private fun takePhotoSteady() {
+        if (!tracker.enabled || !link.isReady) {
+            engine.takePhoto()
+            return
+        }
+        photoHold.on = true
+        viewModelScope.launch {
+            delay(150)
+            engine.takePhoto { photoHold.on = false }
+            delay(4_000)
+            photoHold.on = false
+        }
+    }
 
     fun toggleAdjustFraming() = _ui.update { it.copy(adjustFraming = !it.adjustFraming) }
 

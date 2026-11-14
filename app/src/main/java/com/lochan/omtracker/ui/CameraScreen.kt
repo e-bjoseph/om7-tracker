@@ -74,6 +74,7 @@ import com.lochan.omtracker.gimbal.GimbalController
 import com.lochan.omtracker.gimbal.GimbalLink
 import com.lochan.omtracker.tracking.NRect
 import com.lochan.omtracker.tracking.TargetState
+import com.lochan.omtracker.tracking.FollowMode
 import com.lochan.omtracker.tracking.TrackStatus
 import kotlinx.coroutines.delay
 import kotlin.math.abs
@@ -216,7 +217,7 @@ private fun PreviewOverlay(vm: MainViewModel, ui: MainViewModel.UiState, target:
                 drawCircle(color, 5.dp.toPx(), mapper.toView(target.aimX, target.aimY))
             }
             if (ui.tracking || adjust) {
-                val f = mapper.toView(settings.framingX, settings.framingY)
+                val f = mapper.toView(settings.framingX, if (target.label == "face") settings.faceFramingY else settings.framingY)
                 val s = if (adjust) 22.dp.toPx() else 10.dp.toPx()
                 val c = Accent.copy(alpha = if (adjust) 1f else 0.7f)
                 drawLine(c, Offset(f.x - s, f.y), Offset(f.x + s, f.y), 2.dp.toPx())
@@ -259,8 +260,8 @@ private fun TopBar(
         Pill(gText, color = gColor, textColor = if (gColor == Panel) Color.White else Color.Black, onClick = onOpenLab)
         if (ui.tracking) {
             val label = when (target.status) {
-                TrackStatus.TRACKING -> "Tracking ${target.label} · ${target.fps.roundToInt()} fps"
-                TrackStatus.LOST -> "Lost"
+                TrackStatus.TRACKING -> if (target.follow == FollowMode.COAST) "Following (out of sight)" else "Tracking ${target.label} · ${target.fps.roundToInt()} fps"
+                TrackStatus.LOST -> "Holding · looking for it"
                 TrackStatus.SEARCHING -> "Searching"
                 TrackStatus.IDLE -> "Tracking on"
             }

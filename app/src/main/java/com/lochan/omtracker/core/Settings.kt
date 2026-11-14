@@ -11,11 +11,17 @@ enum class VideoPreset(val label: String, val uhd: Boolean, val fps: Int) {
     FHD60("1080p 60", false, 60),
 }
 
-/** Control-loop presets: gain (deg/s per deg of error), damping, top speed (deg/s), acceleration (deg/s²). */
-enum class TrackSpeed(val label: String, val kp: Float, val kd: Float, val maxDps: Float, val accel: Float) {
-    SLOW("Slow", 1.6f, 0.10f, 45f, 70f),
-    NORMAL("Normal", 2.6f, 0.15f, 90f, 160f),
-    FAST("Fast", 3.6f, 0.20f, 120f, 320f),
+/**
+ * Motion styles: gain (deg/s per deg of error), damping, top speed (deg/s), acceleration (deg/s²), jerk
+ * (deg/s³, how quickly acceleration builds: soft starts and stops), how much of the subject's own speed is
+ * added straight away (feedforward), and a deadzone multiplier.
+ */
+enum class TrackSpeed(
+    val label: String, val kp: Float, val kd: Float, val maxDps: Float, val accel: Float, val jerk: Float, val ff: Float, val deadzoneScale: Float,
+) {
+    CINEMATIC("Cinematic", 1.5f, 0.06f, 30f, 60f, 240f, 0.7f, 1.6f),
+    NORMAL("Normal", 2.4f, 0.10f, 60f, 150f, 900f, 0.8f, 1.0f),
+    SPORT("Sport", 3.4f, 0.15f, 90f, 320f, 2500f, 0.9f, 0.8f),
 }
 
 enum class SubjectType(val label: String) {
@@ -44,9 +50,13 @@ data class AppSettings(
     val trackTilt: Boolean = true,
     val framingX: Float = 0.5f,
     val framingY: Float = 0.42f,
+    /** Where the eyes sit when a face is followed (selfies): about a third of the way down. */
+    val faceFramingY: Float = 0.38f,
     val latencyFactor: Float = 0.8f,
     val gestures: Boolean = false,
     val gestureRecord: Boolean = true,
+    /** Test: run the person/object detector on the GPU with its float16 model. */
+    val detectorGpu: Boolean = false,
     // Gimbal
     val invertPan: Boolean = false,
     val invertTilt: Boolean = false,
@@ -103,6 +113,7 @@ class SettingsStore(context: Context) {
         put("showTrackerView", s.showTrackerView)
         put("trackSpeed", s.trackSpeed.name); put("subject", s.subject.name); put("deadzoneDeg", s.deadzoneDeg.toDouble())
         put("trackTilt", s.trackTilt); put("framingX", s.framingX.toDouble()); put("framingY", s.framingY.toDouble())
+        put("faceFramingY", s.faceFramingY.toDouble()); put("detectorGpu", s.detectorGpu)
         put("latencyFactor", s.latencyFactor.toDouble())
         put("gestures", s.gestures); put("gestureRecord", s.gestureRecord)
         put("invertPan", s.invertPan); put("invertTilt", s.invertTilt); put("maxSpeedDps", s.maxSpeedDps.toDouble())
@@ -131,12 +142,18 @@ class SettingsStore(context: Context) {
             histogram = j.optBoolean("histogram", d.histogram),
             showDetections = j.optBoolean("showDetections", d.showDetections),
             showTrackerView = j.optBoolean("showTrackerView", d.showTrackerView),
-            trackSpeed = enumOr(j.optString("trackSpeed"), d.trackSpeed),
+            trackSpeed = when (j.optString("trackSpeed")) {
+                "SLOW" -> TrackSpeed.CINEMATIC
+                "FAST" -> TrackSpeed.SPORT
+                else -> enumOr(j.optString("trackSpeed"), d.trackSpeed)
+            },
             subject = enumOr(j.optString("subject"), d.subject),
             deadzoneDeg = f("deadzoneDeg", d.deadzoneDeg),
             trackTilt = j.optBoolean("trackTilt", d.trackTilt),
             framingX = f("framingX", d.framingX),
             framingY = f("framingY", d.framingY),
+            faceFramingY = f("faceFramingY", d.faceFramingY),
+            detectorGpu = j.optBoolean("detectorGpu", d.detectorGpu),
             latencyFactor = f("latencyFactor", d.latencyFactor),
             gestures = j.optBoolean("gestures", d.gestures),
             gestureRecord = j.optBoolean("gestureRecord", d.gestureRecord),

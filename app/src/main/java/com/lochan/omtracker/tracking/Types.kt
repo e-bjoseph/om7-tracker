@@ -78,6 +78,13 @@ data class TargetState(
     val fps: Float = 0f,
     val detections: List<Det> = emptyList(),
     val note: String? = null,
+    /** Follow / coast / hold for the chosen subject. */
+    val follow: FollowMode = FollowMode.HOLD,
+    /** The subject's own angular speed (deg/s, camera-view terms: + = right / up), for feedforward. */
+    val vx: Float = 0f,
+    val vy: Float = 0f,
+    /** Track ID of the chosen subject (0 = none). */
+    val id: Int = 0,
 )
 
 sealed class GestureEvent {
