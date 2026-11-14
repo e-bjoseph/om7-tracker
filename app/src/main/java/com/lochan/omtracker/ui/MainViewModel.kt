@@ -31,11 +31,13 @@ import com.lochan.omtracker.core.ThermalWatch
 import com.lochan.omtracker.core.AppSettings
 import com.lochan.omtracker.core.SubjectType
 import com.lochan.omtracker.gimbal.Attitude
-import com.lochan.omtracker.gimbal.Candidate
+import com.lochan.omtracker.gimbal.ButtonAnalysis
+import com.lochan.omtracker.gimbal.ButtonMatcher
 import com.lochan.omtracker.gimbal.GimbalButton
 import com.lochan.omtracker.gimbal.GimbalCmd
 import com.lochan.omtracker.gimbal.GimbalController
 import com.lochan.omtracker.gimbal.StatusPush
+import com.lochan.omtracker.gimbal.keyName
 import com.lochan.omtracker.gimbal.parseHex
 import com.lochan.omtracker.tracking.GestureEvent
 import com.lochan.omtracker.tracking.SubjectTracker
@@ -84,7 +86,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         override fun speed(nowNs: Long): FloatArray? = if (on) floatArrayOf(0f, 0f) else null
     }
 
-    data class LearnState(val button: GimbalButton, val phase: String, val candidates: List<Candidate> = emptyList(), val running: Boolean = true)
+    /** Guided setup of the gimbal's buttons in Gimbal Lab: what to do now, and afterwards what was found. */
+    data class ButtonSetup(val prompt: String, val running: Boolean = true, val results: List<String> = emptyList())
 
     data class UiState(
         val mode: CaptureMode = CaptureMode.VIDEO,
@@ -97,7 +100,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val countdown: Int = 0,
         val message: String? = null,
         val busyText: String? = null,
-        val learn: LearnState? = null,
+        val buttonSetup: ButtonSetup? = null,
         val axisPrompt: String? = null,
         /** Yes/no question after a Gimbal Lab diagnostic move; the answer goes into the log. */
         val diagQuestion: String? = null,
@@ -127,7 +130,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _ui.update { it.copy(tracking = false) }
             toast("Tracking stopped. $reason. Tap Track to try again (it re-checks directions first).")
         }
-        viewModelScope.launch { buttons.events.collect { onGimbalButton(it) } }
+        viewModelScope.launch { buttons.events.collect { onGimbalPress(it) } }
+        viewModelScope.launch { gimbalButtonLoop() }
         viewModelScope.launch { tracker.gestures.collect { onGesture(it) } }
         viewModelScope.launch(Dispatchers.Default) { tracker.state.collect { dolly.onTarget(it) } }
         viewModelScope.launch { engine.state.map { it.recording }.distinctUntilChanged().collect { rec -> if (!rec) dolly.stop() } }
@@ -446,14 +450,39 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return null
     }
 
-    private fun onGimbalButton(b: GimbalButton) {
-        if (_ui.value.learn != null) return
-        when (b) {
-            GimbalButton.RECORD -> onShutter()
-            GimbalButton.TRIGGER -> toggleTracking()
-            GimbalButton.SWITCH -> switchCamera()
-            GimbalButton.ZOOM_IN -> engine.zoomBy(1.12f)
-            GimbalButton.ZOOM_OUT -> engine.zoomBy(1f / 1.12f)
+    /**
+     * The gimbal's buttons, as Mimo uses them. Double/triple presses of the trigger (recentre, turn around) and a
+     * double press of the switch button (portrait/landscape) are done by the gimbal itself, so the app ignores them.
+     */
+    private fun onGimbalPress(p: ButtonMatcher.Press) {
+        if (_ui.value.buttonSetup?.running == true) return
+        when (p.button) {
+            GimbalButton.RECORD -> if (p.count == 1) onShutter()
+            GimbalButton.TRIGGER -> if (p.count == 1) toggleTracking()
+            GimbalButton.SWITCH -> when (p.count) {
+                1 -> switchCamera()
+                3 -> setMode(if (_ui.value.mode == CaptureMode.PHOTO) CaptureMode.VIDEO else CaptureMode.PHOTO)
+                else -> Unit
+            }
+            GimbalButton.ZOOM_IN -> engine.zoomBy(1.08f)
+            GimbalButton.ZOOM_OUT -> engine.zoomBy(1f / 1.08f)
+        }
+    }
+
+    /** Finishes button press counts, and keeps zooming while the zoom slider is held. */
+    private suspend fun gimbalButtonLoop() {
+        var heldMs = 0
+        while (true) {
+            delay(50)
+            buttons.tick()
+            val zin = buttons.held(GimbalButton.ZOOM_IN)
+            val zout = buttons.held(GimbalButton.ZOOM_OUT)
+            if ((zin || zout) && _ui.value.buttonSetup?.running != true) {
+                heldMs += 50
+                if (heldMs > 300) engine.zoomBy(if (zin) 1.025f else 1f / 1.025f) // about 1.6× a second
+            } else {
+                heldMs = 0
+            }
         }
     }
 
@@ -491,7 +520,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Hardware keys (incl. a gimbal acting as a Bluetooth keyboard). Returns true if consumed. */
     fun onKeyDown(keyCode: Int): Boolean {
         if (monitor.onKeyDuringCapture(keyCode)) return true
-        if (buttons.onKey(keyCode) != null) return true
+        // Between button-setup steps, a stray shutter press shouldn't start a recording.
+        if (_ui.value.buttonSetup?.running == true && keyCode != KeyEvent.KEYCODE_BACK) return true
+        if (buttons.onKey(keyCode)) return true
         if (settings.value.volumeKeyShutter &&
             (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_CAMERA)
         ) {
@@ -788,33 +819,74 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun sendOrientation(portrait: Boolean) =
         toast(gimbal.send(GimbalCmd.SET, GimbalCmd.ORIENT, GimbalCmd.orientation(portrait)) ?: if (portrait) "Portrait sent" else "Landscape sent")
 
-    fun learn(b: GimbalButton) {
-        if (_ui.value.learn?.running == true) return
-        if (!link.isReady) toast("Gimbal not connected: only keyboard-style buttons can be learned")
+    private val setupSteps = listOf(
+        GimbalButton.RECORD to "Press the RECORD button once, wait a second. 3 times.",
+        GimbalButton.TRIGGER to "Press the TRIGGER (under the handle) once, wait a second. 3 times.",
+        GimbalButton.SWITCH to "Press the SWITCH button once, wait a second. 3 times.",
+        GimbalButton.ZOOM_IN to "Push the ZOOM slider UP and let go. 3 times.",
+        GimbalButton.ZOOM_OUT to "Push the ZOOM slider DOWN and let go. 3 times.",
+    )
+
+    /**
+     * Guided setup: a hands-off moment, then one control at a time, and the app works out what each one sends.
+     * With [only], just that control (checked against the hands-off moment and the other mapped controls).
+     * Ends with a short joystick move, only so the log shows what the stick sends.
+     */
+    fun setupButtons(only: GimbalButton? = null) {
+        if (_ui.value.buttonSetup?.running == true) return
+        if (!link.isReady) toast("Gimbal not connected: only buttons that work like a keyboard can be found")
         viewModelScope.launch {
-            _ui.update { it.copy(learn = LearnState(b, "Hands off the gimbal… (3 s)")) }
+            val todo = setupSteps.filter { only == null || it.first == only }
+            fun show(text: String) = _ui.update { it.copy(buttonSetup = ButtonSetup(text)) }
+            AppLog.i("Lab", "Button setup started" + (only?.let { " ($it only)" } ?: ""))
+            show("Hands off the gimbal for 3 seconds…")
             monitor.startCapture()
             delay(3000)
-            val base = monitor.stopCapture()
-            _ui.update { it.copy(learn = LearnState(b, "Now press: ${b.label}, 2 or 3 times (5 s)")) }
-            monitor.startCapture()
-            delay(5000)
-            val cap = monitor.stopCapture()
-            val cands = if (base != null && cap != null) buttons.analyze(base.frames(), cap.frames(), cap.keys()) else emptyList()
-            AppLog.i("Lab", "Learn $b: ${cands.joinToString { it.sig.describe() + " (" + it.score + ")" }}")
-            _ui.update {
-                it.copy(learn = LearnState(b, if (cands.isEmpty()) "Nothing new showed up. Is the gimbal connected, and is Mimo closed?" else "Pick the match (the top one is most likely):", cands, running = false))
+            val base = monitor.stopCapture()?.frames().orEmpty()
+            val steps = ArrayList<ButtonAnalysis.Step>()
+            for ((b, text) in todo) {
+                for (n in 2 downTo 1) {
+                    show("Next: $text\nStarting in $n…")
+                    delay(1000)
+                }
+                show("Now: $text")
+                AppLog.i("Lab", "Button setup: now ${b.name}")
+                monitor.startCapture()
+                delay(6500)
+                val cap = monitor.stopCapture()
+                val frames = cap?.frames().orEmpty()
+                val keys = cap?.keys().orEmpty()
+                val cands = ButtonAnalysis.analyze(base, frames, keys)
+                AppLog.i(
+                    "Lab",
+                    "Button setup ${b.name}: " + cands.joinToString { "${it.sig.describe(::keyName)} (score ${it.score.toInt()}, ${it.hits}×)" }.ifEmpty { "nothing changed" },
+                )
+                steps += ButtonAnalysis.Step(b, cands, frames, keys)
             }
+            if (only == null) {
+                show("Last one: move the JOYSTICK right and let go, then up and let go.")
+                AppLog.i("Lab", "Button setup: joystick right, then up (for the log)")
+                delay(5000)
+            }
+            val taken = if (only == null) emptyList() else buttons.sigs.value.filterKeys { it != only }.values
+            val picked = ButtonAnalysis.choose(steps, taken)
+            if (only == null) GimbalButton.entries.forEach { buttons.clear(it) } else buttons.clear(only)
+            buttons.setAll(picked)
+            val results = todo.map { (b, _) ->
+                "${b.label}: " + (picked[b]?.describe(::keyName) ?: "not found")
+            }
+            results.forEach { AppLog.i("Lab", "Button setup result: $it") }
+            val missing = todo.map { it.first }.filter { it !in picked }
+            val hint = when {
+                missing.isEmpty() -> "All set. The buttons work on the camera screen now."
+                GimbalButton.RECORD in missing -> "Some buttons sent nothing the app could see. Export the log and send it, so they can be added by hand."
+                else -> "Some weren't found. Try those again with Redo, or export the log and send it."
+            }
+            _ui.update { it.copy(buttonSetup = ButtonSetup(hint, running = false, results = results)) }
         }
     }
 
-    fun acceptCandidate(b: GimbalButton, c: Candidate) {
-        buttons.set(b, c.sig)
-        _ui.update { it.copy(learn = null) }
-        toast("${b.label} mapped")
-    }
-
-    fun cancelLearn() = _ui.update { it.copy(learn = null) }
+    fun closeButtonSetup() = _ui.update { it.copy(buttonSetup = null) }
 
     /** Saves the log to Download/OM Tracker, so it can be attached to any chat (sharing to Claude opens a new one). */
     fun saveLog(context: Context) = logAction("Save") {
@@ -862,7 +934,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             appendLine(settings.value.toString())
             appendLine()
             appendLine("== Learned buttons ==")
-            buttons.sigs.value.forEach { (k, v) -> appendLine("$k: ${v.describe()}") }
+            buttons.sigs.value.forEach { (k, v) -> appendLine("$k: ${v.describe(::keyName)}") }
             appendLine()
             appendLine("== Gimbal ==")
             appendLine(gimbal.status.value.toString())

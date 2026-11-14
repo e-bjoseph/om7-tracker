@@ -17,7 +17,7 @@ A camera app for the **DJI Osmo Mobile 7** on a **Nothing Phone (3a)**: 4K recor
 3. Tap the **Build (spanner) icon → Gimbal Lab**.
    1. **Connect:** tap Scan, then Connect on the device marked "likely the gimbal". The app reconnects automatically after that.
    2. **Test moves:** point the camera at something with detail and tap **Auto direction check**. The gimbal moves a little right, left, up and down while the camera watches, and the app sets the directions itself (when the camera turns right, the scene slides left). The first time you tap Track it runs this check automatically. The manual `10°/s ▶` buttons are still there if you want to see it for yourself.
-   3. **Learn buttons:** for Record, Trigger, Switch and the zoom slider, tap Learn, keep still for 3 s, then press that button 2–3 times. Pick the top match.
+   3. **Gimbal buttons:** tap **Set up buttons** and do what the card says (about a minute): hands off, then the record button, trigger, switch button and zoom slider up and down, three times each. The app works out what each one sends on your unit. Afterwards: record button = photo / start-stop recording, trigger once = tracking on/off, switch once = front/back camera, switch three times = photo/video, zoom slider = zoom (hold to keep zooming). Double/triple trigger presses (recentre, turn around), a double switch press (portrait/landscape), the joystick and the M button are handled by the gimbal itself.
    4. **STOP** (top right) halts all motion at any time. The gimbal's own power button always works too.
 4. Back on the camera screen: tap **Track** (or long-press a subject), then record.
 
@@ -34,7 +34,7 @@ If anything misbehaves: Gimbal Lab → **Export & share log**, and send the file
 | Mimo feature | Here | Notes |
 | --- | --- | --- |
 | ActiveTrack (person, face, pet, any object) | Yes | MediaPipe detector + OpenCV NanoTrack; long-press any subject |
-| Trigger to start/stop tracking | Yes | After learning the trigger in Gimbal Lab |
+| Gimbal buttons (record, trigger, switch, zoom slider) | Yes | After **Set up buttons** in Gimbal Lab |
 | Gesture control (palm = track, V = record) | Yes | Settings → Gesture control |
 | Framing position | Yes | **Frame** button, drag the crosshair |
 | Tracking speed / deadzone | Yes | Slow / Normal / Fast, deadzone slider |
@@ -45,7 +45,7 @@ If anything misbehaves: Gimbal Lab → **Export & share log**, and send the file
 | Panorama | Partly | Gimbal shoots the sequence; stitch in Google Photos, Snapseed or Hugin |
 | DynamicZoom (dolly zoom) | Yes | Keeps the subject's size while you walk; 1×–1.95× |
 | Pro mode (ISO, shutter, WB, focus, EV) | Yes | **Pro** button |
-| Zoom presets and zoom slider | Yes | Slider after learning it |
+| Zoom presets and zoom slider | Yes | Slider after setting up the buttons |
 | On-screen joystick | Yes | **Stick** button |
 | Recentre | Yes | After the direction check; double-pressing the trigger also works (gimbal firmware) |
 | Portrait / landscape | Yes | Gimbal's switch button rotates the phone; the app follows |

@@ -239,6 +239,8 @@ class GimbalLink(private val context: Context, private val listenFff3: () -> Boo
                 return
             }
             AppLog.i(TAG, "FFF0 characteristics: " + svc.characteristics.joinToString { "${short(it.uuid)}(props=${it.properties})" })
+            // 1812 here would mean the gimbal can also act as a Bluetooth keyboard (shutter as a volume key).
+            AppLog.i(TAG, "Services: " + g.services.joinToString { short(it.uuid) })
             writeChar = svc.getCharacteristic(WRITE)
                 ?: svc.characteristics.firstOrNull { (it.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0 }
             notifyQueue.clear()

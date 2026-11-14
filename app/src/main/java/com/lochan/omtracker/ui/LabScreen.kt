@@ -46,11 +46,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lochan.omtracker.core.AppLog
 import com.lochan.omtracker.gimbal.GimbalButton
+import com.lochan.omtracker.gimbal.keyName
 import com.lochan.omtracker.gimbal.GimbalLink
 import com.lochan.omtracker.gimbal.PacketMonitor
 import kotlinx.coroutines.delay
 
-/** Phase 1 tools on the phone: connect, test moves, watch packets, learn buttons, export a log. */
+/** Phase 1 tools on the phone: connect, test moves, watch packets, set up the gimbal's buttons, export a log. */
 @Composable
 fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
@@ -70,7 +71,7 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
             delay(500)
         }
     }
-    LaunchedEffect(Unit) { vm.buttons.events.collect { lastEvent = "${it.label} at ${System.currentTimeMillis() % 100000}" } }
+    LaunchedEffect(Unit) { vm.buttons.events.collect { lastEvent = it.button.label + if (it.count > 1) " ×${it.count}" else "" } }
 
     Surface(Modifier.fillMaxSize(), color = Color(0xFF0B0D10)) {
         LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -226,28 +227,28 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
             }
 
             item {
-                Card("4 · Learn the gimbal's buttons") {
-                    Text("For each button: tap Learn, keep still for 3 s, then press that button 2–3 times.", color = Color.Gray, fontSize = 12.sp)
-                    if (lastEvent.isNotEmpty()) Text("Last button event: $lastEvent", color = Accent, fontSize = 12.sp)
+                Card("4 · Gimbal buttons") {
+                    Text(
+                        "Lets the record button, trigger, switch button and zoom slider work in this app. Tap Set up and do what it says: about a minute.",
+                        color = Color.Gray, fontSize = 12.sp,
+                    )
+                    if (lastEvent.isNotEmpty()) Text("Last button: $lastEvent", color = Accent, fontSize = 12.sp)
+                    val setup = ui.buttonSetup
+                    if (setup?.running != true) TextButton(onClick = { vm.setupButtons() }) { Text("Set up buttons") }
+                    setup?.let { st ->
+                        Text(st.prompt, color = Warn, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                        st.results.forEach { Text(it, color = Color.White, fontSize = 12.sp) }
+                        if (!st.running) TextButton(onClick = { vm.closeButtonSetup() }) { Text("OK") }
+                    }
                     GimbalButton.entries.forEach { b ->
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                             Column(Modifier.weight(1f)) {
                                 Text(b.label, color = Color.White, fontSize = 14.sp)
-                                Text(sigs[b]?.describe() ?: "not learned", color = if (sigs[b] != null) Accent else Color.Gray, fontSize = 11.sp)
+                                Text(sigs[b]?.describe(::keyName) ?: "not set up", color = if (sigs[b] != null) Accent else Color.Gray, fontSize = 11.sp)
                             }
-                            TextButton(onClick = { vm.learn(b) }) { Text("Learn") }
+                            if (setup?.running != true) TextButton(onClick = { vm.setupButtons(b) }) { Text("Redo") }
                             if (sigs[b] != null) TextButton(onClick = { vm.buttons.clear(b) }) { Text("Clear") }
                         }
-                    }
-                    ui.learn?.let { l ->
-                        Text("${l.button.label}: ${l.phase}", color = Warn, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        l.candidates.forEach { c ->
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("${c.sig.describe()}  (score ${c.score.toInt()}, presses ${c.hits})", color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                                TextButton(onClick = { vm.acceptCandidate(l.button, c) }) { Text("Use") }
-                            }
-                        }
-                        if (!l.running) TextButton(onClick = { vm.cancelLearn() }) { Text("Cancel") }
                     }
                 }
             }
