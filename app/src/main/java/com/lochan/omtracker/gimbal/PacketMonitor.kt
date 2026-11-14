@@ -72,6 +72,23 @@ class PacketMonitor {
 
     fun clear() = synchronized(entries) { entries.clear() }
 
+    /** Last payload of every message type, to compare against later with [diffSince]. */
+    fun snapshot(): Map<Long, ByteArray> = synchronized(entries) { entries.mapValues { it.value.last } }
+
+    /** One line per message type whose payload changed since [snap], listing only the changed bytes. */
+    fun diffSince(snap: Map<Long, ByteArray>): List<String> = synchronized(entries) {
+        entries.values.mapNotNull { e ->
+            val old = snap[e.f.key] ?: return@mapNotNull null
+            val cur = e.last
+            val idx = (0 until maxOf(old.size, cur.size)).filter { i -> old.getOrNull(i) != cur.getOrNull(i) }
+            if (idx.isEmpty()) return@mapNotNull null
+            fun hx(b: Byte?) = b?.let { "%02X".format(it.toInt() and 0xFF) } ?: "--"
+            "%02X→%02X %02X/%02X changed: ".format(e.f.sender, e.f.receiver, e.f.cmdSet, e.f.cmdId) +
+                idx.take(20).joinToString(" ") { i -> "[$i]${hx(old.getOrNull(i))}→${hx(cur.getOrNull(i))}" } +
+                (if (idx.size > 20) " …+${idx.size - 20} more" else "")
+        }
+    }
+
     fun startCapture(): Capture = Capture().also { capture = it }
 
     fun stopCapture(): Capture? {

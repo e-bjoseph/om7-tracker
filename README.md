@@ -16,7 +16,7 @@ A camera app for the **DJI Osmo Mobile 7** on a **Nothing Phone (3a)**: 4K recor
 2. Open OM Tracker and allow camera, microphone and Bluetooth.
 3. Tap the **Build (spanner) icon → Gimbal Lab**.
    1. **Connect:** tap Scan, then Connect on the device marked "likely the gimbal". The app reconnects automatically after that.
-   2. **Test moves:** tap `10°/s ▶`. The gimbal should turn right for 0.6 s. Answer the question that appears; if it went the wrong way the app flips the direction for you. Do the same for tilt up.
+   2. **Test moves:** point the camera at something with detail and tap **Auto direction check**. The gimbal moves a little right, left, up and down while the camera watches, and the app sets the directions itself (when the camera turns right, the scene slides left). The first time you tap Track it runs this check automatically. The manual `10°/s ▶` buttons are still there if you want to see it for yourself.
    3. **Learn buttons:** for Record, Trigger, Switch and the zoom slider, tap Learn, keep still for 3 s, then press that button 2–3 times. Pick the top match.
    4. **STOP** (top right) halts all motion at any time. The gimbal's own power button always works too.
 4. Back on the camera screen: tap **Track** (or long-press a subject), then record.
@@ -58,6 +58,12 @@ Camera ──► GPU renderer (CameraX effect) ──► preview on screen
                                                             ▼
                          DUML speed command (04/0C) over BLE → OM 7
 ```
+
+Detection runs on the CPU (MediaPipe + XNNPACK, int8 EfficientDet-Lite0). The int8 model can't run on
+MediaPipe's GPU delegate, and on the CPU it's as fast while leaving the GPU to the camera.
+
+Safety net: if tracking ever turns *away* from the subject (a reversed axis), the app stops tracking and re-runs
+the direction check the next time you tap Track.
 
 Source layout (`app/src/main/java/com/lochan/omtracker/`):
 

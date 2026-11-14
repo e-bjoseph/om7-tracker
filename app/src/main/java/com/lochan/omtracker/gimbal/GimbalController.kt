@@ -32,18 +32,6 @@ class GimbalController(
         fun speed(nowNs: Long): FloatArray?
     }
 
-    data class Attitude(
-        val pitch: Float,
-        val roll: Float,
-        val yaw: Float,
-        val modeByte: Int?,
-        val panMotor: Float?,
-        val limitFlags: Int?,
-        val tiltMotor: Float?,
-        val payloadSize: Int,
-        val atMs: Long,
-    )
-
     data class Status(
         val link: GimbalLink.Info = GimbalLink.Info(),
         val attitude: Attitude? = null,
@@ -79,6 +67,14 @@ class GimbalController(
     @Volatile private var lastYaw = 0f
     @Volatile private var lastPitch = 0f
 
+    // Movement summary for the log: one line per stretch of movement from one source.
+    private var moveName: String? = null
+    private var moveStartNs = 0L
+    private var moveFrames = 0
+    private var movePeakYaw = 0f
+    private var movePeakPitch = 0f
+    private var moveStartAtt: Attitude? = null
+
     init {
         link.onBytes = { onBytes(it) }
         exec.scheduleAtFixedRate({ tick() }, 100, 40, TimeUnit.MILLISECONDS)
@@ -105,7 +101,9 @@ class GimbalController(
                 val yaw = v[0].coerceIn(-cfg.maxSpeedDps, cfg.maxSpeedDps)
                 val pitch = v[1].coerceIn(-cfg.maxSpeedDps, cfg.maxSpeedDps)
                 val isZero = abs(yaw) < 0.05f && abs(pitch) < 0.05f
-                if (ready && (!isZero || !lastWasZero)) sendSpeed(yaw, pitch, cfg)
+                val sent = ready && (!isZero || !lastWasZero)
+                if (sent) sendSpeed(yaw, pitch, cfg)
+                trackMove(best?.name, yaw, pitch, sent, now)
                 history.add(now, if (ready) yaw else 0f, if (ready) pitch else 0f)
                 lastWasZero = isZero
                 activeName = best?.name
@@ -113,6 +111,7 @@ class GimbalController(
                 lastPitch = pitch
             } else {
                 if (ready && !lastWasZero) sendSpeed(0f, 0f, cfg)
+                trackMove(null, 0f, 0f, false, now)
                 history.add(now, 0f, 0f)
                 lastWasZero = true
                 activeName = null
@@ -122,6 +121,30 @@ class GimbalController(
             if (++tickN % 5 == 0L) publish()
         } catch (t: Throwable) {
             AppLog.e("Gimbal", "Tick failed", t)
+        }
+    }
+
+    private fun trackMove(name: String?, yaw: Float, pitch: Float, sent: Boolean, now: Long) {
+        if (name != moveName) {
+            moveName?.let { n ->
+                val ms = (now - moveStartNs) / 1_000_000
+                val a0 = moveStartAtt
+                val a1 = attitude
+                val turned = if (a0 != null && a1 != null && a1.atMs != a0.atMs)
+                    ", gimbal yaw change so far %+.1f° pitch %+.1f°".format(StatusPush.angleDiff(a1.yaw, a0.yaw), a1.pitch - a0.pitch) else ""
+                AppLog.d("Gimbal", "Moved by %s for %d ms: %d frames, peak %.1f / %.1f °/s%s".format(n, ms, moveFrames, movePeakYaw, movePeakPitch, turned))
+            }
+            moveName = name
+            moveStartNs = now
+            moveFrames = 0
+            movePeakYaw = 0f
+            movePeakPitch = 0f
+            moveStartAtt = attitude
+        }
+        if (name != null) {
+            if (sent) moveFrames++
+            if (abs(yaw) > abs(movePeakYaw)) movePeakYaw = yaw
+            if (abs(pitch) > abs(movePeakPitch)) movePeakPitch = pitch
         }
     }
 
@@ -188,21 +211,11 @@ class GimbalController(
         }
     }
 
-    private fun i16(p: ByteArray, at: Int): Int = (p[at].toInt() and 0xFF) or (p[at + 1].toInt() shl 8)
-
     private fun parseAttitude(p: ByteArray) {
         val now = SystemClock.uptimeMillis()
-        attitude = Attitude(
-            pitch = i16(p, 0) / 10f,
-            roll = i16(p, 2) / 10f,
-            yaw = i16(p, 4) / 10f,
-            modeByte = p.getOrNull(6)?.toInt()?.and(0xFF),
-            panMotor = if (p.size >= 10) i16(p, 8) / 10f else null,
-            limitFlags = p.getOrNull(10)?.toInt()?.and(0xFF),
-            tiltMotor = if (p.size >= 22) i16(p, 20) / 10f else null,
-            payloadSize = p.size,
-            atMs = now,
-        )
+        val a = StatusPush.parse(p, now) ?: return
+        if (attitude == null) AppLog.i("Gimbal", "First status: ${a.describe()}")
+        attitude = a
         pushCount++
         val span = now - pushWindowStart
         if (span >= 2000) {

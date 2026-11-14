@@ -1,5 +1,6 @@
 package com.lochan.omtracker.control
 
+import com.lochan.omtracker.core.AppLog
 import com.lochan.omtracker.core.SettingsStore
 import com.lochan.omtracker.gimbal.GimbalController
 import com.lochan.omtracker.tracking.SubjectTracker
@@ -33,6 +34,12 @@ class TrackingController(
     @Volatile var debug: String = ""
         private set
 
+    /** Called (with the axis name) when tracking had to stop because an axis turned away from the subject. */
+    @Volatile var onRunaway: ((String) -> Unit)? = null
+
+    private val yawGuard = RunawayGuard()
+    private val pitchGuard = RunawayGuard()
+
     override fun speed(nowNs: Long): FloatArray? {
         val cfg = settings.value
         val sp = cfg.trackSpeed
@@ -41,6 +48,8 @@ class TrackingController(
         val t = tracker.state.value
         val fresh = nowNs - t.frameNanos < 500_000_000L
         if (!tracker.enabled || t.status != TrackStatus.TRACKING || t.box == null || !fresh || t.frameW <= 0 || t.frameH <= 0) {
+            yawGuard.reset()
+            pitchGuard.reset()
             return easeToZero(sp.accel * dt)
         }
 
@@ -54,6 +63,10 @@ class TrackingController(
         ePitch = softDeadzone(ePitch, cfg.deadzoneDeg * 1.3f)
 
         if (t.frameNanos != lastFrameNs) {
+            if (guard(t, thX, thY)) {
+                lastFrameNs = t.frameNanos
+                return floatArrayOf(0f, 0f)
+            }
             val fdt = if (lastFrameNs == 0L) 0.033f else ((t.frameNanos - lastFrameNs) / 1e9f).coerceIn(0.01f, 0.3f)
             dYaw = 0.6f * dYaw + 0.4f * ((eYaw - prevErrYaw) / fdt)
             dPitch = 0.6f * dPitch + 0.4f * ((ePitch - prevErrPitch) / fdt)
@@ -70,6 +83,38 @@ class TrackingController(
         cmdPitch += (targetPitch - cmdPitch).coerceIn(-step, step)
         debug = "err %.1f° / %.1f°  →  %.1f / %.1f °/s".format(eYaw, ePitch, cmdYaw, cmdPitch)
         return floatArrayOf(cmdYaw, cmdPitch)
+    }
+
+    /**
+     * Runaway check on each new frame: if an axis turns away from the subject, stop tracking (the gimbal must not
+     * keep spinning away) and let the app re-run the direction check. Returns true if it stopped.
+     */
+    private fun guard(t: TargetState, thX: Float, thY: Float): Boolean {
+        val f = t.frameNanos
+        yawGuard.add(f, atanDeg((2f * t.aimX - 1f) * thX))
+        pitchGuard.add(f, -atanDeg((2f * t.aimY - 1f) * thY))
+        val lag = 150_000_000L // the gimbal starts moving a little after we command it
+        val now = gimbal.rotationSince(f - lag)
+        fun turned(ref: Long, axis: Int) = gimbal.rotationSince(ref - lag)[axis] - now[axis]
+        var why: String? = null
+        yawGuard.reference(f)?.let { (rt, rc) ->
+            val drift = yawGuard.driftSince(rc)
+            val u = turned(rt, 0)
+            if (yawGuard.check(drift, u)) why = "Pan: turned %.0f° but the subject drifted %.0f° the same way".format(u, drift)
+        }
+        if (why == null && settings.value.trackTilt) pitchGuard.reference(f)?.let { (rt, rc) ->
+            val drift = pitchGuard.driftSince(rc)
+            val u = turned(rt, 1)
+            if (pitchGuard.check(drift, u)) why = "Tilt: turned %.0f° but the subject drifted %.0f° the same way".format(u, drift)
+        }
+        val reason = why ?: return false
+        AppLog.w("Track", "Wrong-way turn detected, stopping. $reason")
+        yawGuard.reset()
+        pitchGuard.reset()
+        cmdYaw = 0f
+        cmdPitch = 0f
+        onRunaway?.invoke(reason.substringBefore(':'))
+        return true
     }
 
     private fun easeToZero(step: Float): FloatArray? {

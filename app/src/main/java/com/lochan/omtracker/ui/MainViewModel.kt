@@ -27,9 +27,11 @@ import com.lochan.omtracker.control.TrackingController
 import com.lochan.omtracker.core.AppLog
 import com.lochan.omtracker.core.AppSettings
 import com.lochan.omtracker.core.SubjectType
+import com.lochan.omtracker.gimbal.Attitude
 import com.lochan.omtracker.gimbal.Candidate
 import com.lochan.omtracker.gimbal.GimbalButton
 import com.lochan.omtracker.gimbal.GimbalCmd
+import com.lochan.omtracker.gimbal.StatusPush
 import com.lochan.omtracker.gimbal.parseHex
 import com.lochan.omtracker.tracking.GestureEvent
 import com.lochan.omtracker.tracking.SubjectTracker
@@ -98,6 +100,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         gimbal.addSource(joystick)
         gimbal.addSource(script)
         link.onReady = { addr -> settings.update { it.copy(lastDevice = addr) } }
+        trackingCtl.onRunaway = { axis ->
+            tracker.setEnabled(false)
+            settings.update { it.copy(directionChecked = false) }
+            _ui.update { it.copy(tracking = false) }
+            toast("$axis turned the wrong way, so tracking stopped. Tap Track again to re-check directions.")
+        }
         viewModelScope.launch { buttons.events.collect { onGimbalButton(it) } }
         viewModelScope.launch { tracker.gestures.collect { onGesture(it) } }
         viewModelScope.launch(Dispatchers.Default) { tracker.state.collect { dolly.onTarget(it) } }
@@ -255,6 +263,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleTracking() {
         val on = !tracker.enabled
+        if (on && link.isReady && !settings.value.directionChecked && !directionCheckFailedThisSession) {
+            // First time with this gimbal: learn which way is right/up from the camera, then start tracking.
+            autoDirectionCheck(thenTrack = true)
+            return
+        }
         tracker.setEnabled(on)
         _ui.update { it.copy(tracking = on) }
         if (on) {
@@ -386,12 +399,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun nudge(yawDps: Float, pitchDps: Float) {
         if (!link.isReady) { toast("Connect the gimbal first"); return }
         val before = gimbal.attitude
+        val snap = monitor.snapshot()
         val cfg = settings.value
         lastNudge = yawDps to pitchDps
+        AppLog.i("Lab", "Nudge: yaw %.0f, pitch %.0f °/s for 0.6 s (invert pan %b, tilt %b)".format(yawDps, pitchDps, cfg.invertPan, cfg.invertTilt))
         gimbal.nudge(yawDps, pitchDps, 600)
         viewModelScope.launch {
-            delay(1700)
-            learnMotorSign(before, gimbal.attitude, yawDps, pitchDps, cfg.invertPan, cfg.invertTilt)
+            // Wait for a status push that arrived after the move settled (they come about once a second).
+            val settledAt = SystemClock.uptimeMillis() + 900
+            val deadline = settledAt + 2500
+            var after = gimbal.attitude
+            while (SystemClock.uptimeMillis() < deadline) {
+                after = gimbal.attitude
+                if (after != null && after.atMs >= settledAt) break
+                delay(100)
+            }
+            logNudgeResult(before, after, snap)
+            learnMotorSign(before, after, yawDps, pitchDps, cfg.invertPan, cfg.invertTilt)
             val q = when {
                 yawDps > 0 -> "Did the camera turn RIGHT?"
                 yawDps < 0 -> "Did the camera turn LEFT?"
@@ -402,9 +426,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun logNudgeResult(before: Attitude?, after: Attitude?, snap: Map<Long, ByteArray>) {
+        if (before == null || after == null || after.atMs == before.atMs) {
+            AppLog.w("Lab", "No fresh gimbal status to compare (before ${before != null}, after ${after != null})")
+        } else {
+            AppLog.i(
+                "Lab",
+                "Gimbal reports: yaw %+.1f°, pitch %+.1f°, roll %+.1f° (%s); b8 %s → %s, b20 %s → %s".format(
+                    StatusPush.angleDiff(after.yaw, before.yaw), after.pitch - before.pitch, after.roll - before.roll,
+                    if (after.fromQuat) "quaternion" else "bytes 0-5",
+                    before.panMotor, after.panMotor, before.tiltMotor, after.tiltMotor,
+                ),
+            )
+        }
+        monitor.diffSince(snap).forEach { AppLog.d("Lab", it) }
+    }
+
     private fun learnMotorSign(
-        before: com.lochan.omtracker.gimbal.GimbalController.Attitude?,
-        after: com.lochan.omtracker.gimbal.GimbalController.Attitude?,
+        before: Attitude?,
+        after: Attitude?,
         yaw: Float,
         pitch: Float,
         invPan: Boolean,
@@ -435,8 +475,101 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    @Volatile private var directionCheckRunning = false
+    /** After one failed automatic check, don't block tracking with it again until the app restarts. */
+    @Volatile private var directionCheckFailedThisSession = false
+
+    /**
+     * Moves the gimbal a little right, left, up and down while watching the whole picture slide. When the camera
+     * turns right the scene slides left, so this tells us the real directions without asking. It also shows
+     * whether the gimbal moves at all, and roughly how far compared with what we asked for.
+     */
+    fun autoDirectionCheck(thenTrack: Boolean = false) {
+        if (!link.isReady) { toast("Connect the gimbal first"); return }
+        if (directionCheckRunning) return
+        directionCheckRunning = true
+        viewModelScope.launch {
+            try {
+                toast("Checking directions — the gimbal will move a little each way")
+                AppLog.i("Check", "Direction check started (invert pan ${settings.value.invertPan}, tilt ${settings.value.invertTilt})")
+                val r1 = probeMove(PROBE_YAW, 0f)
+                val r2 = probeMove(-PROBE_YAW, 0f)
+                val t1 = probeMove(0f, PROBE_PITCH)
+                val t2 = probeMove(0f, -PROBE_PITCH)
+                val st = tracker.state.value
+                val (thX, thY) = TrackingController.tanHalves(st, engine.tanHalfLong())
+                val fovX = 2f * Math.toDegrees(kotlin.math.atan(thX.toDouble())).toFloat()
+                val fovY = 2f * Math.toDegrees(kotlin.math.atan(thY.toDouble())).toFloat()
+                // Camera turned right ⇒ scene moved left (dx < 0). Camera tilted up ⇒ scene moved down (dy > 0).
+                val right1 = -r1.dx * fovX
+                val right2 = -r2.dx * fovX
+                val up1 = t1.dy * fovY
+                val up2 = t2.dy * fovY
+                val expectPan = PROBE_YAW * PROBE_MS / 1000f
+                val expectTilt = PROBE_PITCH * PROBE_MS / 1000f
+                AppLog.i(
+                    "Check",
+                    "Pan moves seen: %+.1f° then %+.1f° (asked ±%.0f°, frames %d/%d usable). Tilt: %+.1f° then %+.1f° (asked ±%.0f°, frames %d/%d)".format(
+                        right1, right2, expectPan, r1.usable + r2.usable, r1.frames + r2.frames,
+                        up1, up2, expectTilt, t1.usable + t2.usable, t1.frames + t2.frames,
+                    ),
+                )
+                val frames = r1.frames + r2.frames + t1.frames + t2.frames
+                if (frames < 8) {
+                    directionCheckFailedThisSession = true
+                    toast("Couldn't see the camera picture. Do the check from the camera screen.")
+                    AppLog.w("Check", "Too few frames ($frames) — camera not running?")
+                    return@launch
+                }
+                val panScore = right1 - right2 // positive if "+yaw" turns right
+                val tiltScore = up1 - up2
+                val msgs = ArrayList<String>()
+                var ok = true
+                fun axis(name: String, score: Float, expect: Float, flip: () -> Unit) {
+                    when {
+                        abs(score) < expect * 0.5f -> {
+                            ok = false
+                            msgs += "$name: no movement seen"
+                        }
+                        score > 0 -> msgs += "$name OK"
+                        else -> { flip(); msgs += "$name was reversed (fixed)" }
+                    }
+                }
+                axis("Pan", panScore, expectPan * 2) { settings.update { it.copy(invertPan = !it.invertPan) } }
+                axis("Tilt", tiltScore, expectTilt * 2) { settings.update { it.copy(invertTilt = !it.invertTilt) } }
+                if (ok) settings.update { it.copy(directionChecked = true) }
+                val summary = msgs.joinToString(" · ")
+                AppLog.i("Check", "$summary → invert pan ${settings.value.invertPan}, tilt ${settings.value.invertTilt}")
+                if (!ok) directionCheckFailedThisSession = true
+                when {
+                    thenTrack -> {
+                        tracker.setEnabled(true)
+                        _ui.update { it.copy(tracking = true) }
+                        toast(
+                            if (ok) "$summary. Tracking on: looking for a ${settings.value.subject.label.lowercase()}"
+                            else "$summary — tracking anyway. Is DJI Mimo closed? Point at something with detail and re-run the check in Gimbal Lab.",
+                        )
+                    }
+                    !ok -> toast("$summary. Is DJI Mimo closed? Point the camera at something with detail (not a blank wall).")
+                    else -> toast(summary)
+                }
+            } finally {
+                directionCheckRunning = false
+            }
+        }
+    }
+
+    private suspend fun probeMove(yawDps: Float, pitchDps: Float): com.lochan.omtracker.tracking.MotionProbe.Result {
+        tracker.probe.start()
+        delay(200)
+        gimbal.nudge(yawDps, pitchDps, PROBE_MS)
+        delay(PROBE_MS + 600)
+        return tracker.probe.stop()
+    }
+
     fun answerAxis(correct: Boolean) {
-        val (y, _) = lastNudge ?: return
+        val (y, p) = lastNudge ?: return
+        AppLog.i("Lab", "Answer for nudge yaw %.0f / pitch %.0f: %s".format(y, p, if (correct) "moved the right way" else "moved the OPPOSITE way"))
         if (!correct) {
             if (y != 0f) settings.update { it.copy(invertPan = !it.invertPan) } else settings.update { it.copy(invertTilt = !it.invertTilt) }
             toast("Direction flipped. Nudge again to confirm.")
@@ -560,6 +693,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toast(msg: String) = _ui.update { it.copy(message = msg) }
     fun clearMessage() = _ui.update { it.copy(message = null) }
+
+    companion object {
+        private const val PROBE_YAW = 20f
+        private const val PROBE_PITCH = 15f
+        private const val PROBE_MS = 600L
+    }
 
     override fun onCleared() {
         gimbal.removeSource(trackingCtl)

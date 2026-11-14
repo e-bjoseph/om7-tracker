@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lochan.omtracker.core.AppLog
 import com.lochan.omtracker.gimbal.GimbalButton
+import com.lochan.omtracker.gimbal.GimbalLink
 import com.lochan.omtracker.gimbal.PacketMonitor
 import kotlinx.coroutines.delay
 
@@ -81,6 +82,19 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
                 }
             }
 
+            ui.message?.let { m ->
+                item {
+                    LaunchedEffect(m) {
+                        delay(6000)
+                        vm.clearMessage()
+                    }
+                    Text(
+                        m, color = Color.Black, fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.fillMaxWidth().background(Accent, RoundedCornerShape(10.dp)).padding(10.dp),
+                    )
+                }
+            }
+
             if (ui.crashed) item {
                 Card("The app crashed last time") {
                     Text("Export the log below and send it so the bug can be fixed.", color = Color.White, fontSize = 13.sp)
@@ -90,7 +104,16 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
             item {
                 Card("1 · Connect") {
                     val info = status.link
-                    Text("State: ${info.state}${info.message?.let { " — $it" } ?: ""}", color = Color.White, fontSize = 13.sp)
+                    val stateText = when (info.state) {
+                        GimbalLink.State.READY -> "Connected ✓ — no need to tap Connect again"
+                        GimbalLink.State.CONNECTING, GimbalLink.State.SETTING_UP -> "Connecting…"
+                        GimbalLink.State.SCANNING -> "Scanning…"
+                        else -> info.state.name.lowercase().replaceFirstChar { it.uppercase() }
+                    }
+                    Text(
+                        "State: $stateText${info.message?.let { " — $it" } ?: ""}",
+                        color = if (info.state == GimbalLink.State.READY) Accent else Color.White, fontSize = 13.sp,
+                    )
                     Text("Device: ${info.name ?: "-"} ${info.address ?: ""}   MTU ${info.mtu}", color = Color.Gray, fontSize = 12.sp)
                     Text("Close DJI Mimo first. Only one app can control the gimbal.", color = Warn, fontSize = 12.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -104,7 +127,11 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
                                 Text(f.name + if (f.likelyGimbal) "  ← likely the gimbal" else "", color = if (f.likelyGimbal) Accent else Color.White, fontSize = 14.sp)
                                 Text("${f.address}  ${f.rssi} dBm${if (f.hasGimbalService) "  FFF0" else ""}", color = Color.Gray, fontSize = 11.sp)
                             }
-                            TextButton(onClick = { vm.connect(f.address) }) { Text("Connect") }
+                            if (f.address == info.address && info.state == GimbalLink.State.READY) {
+                                Text("Connected", color = Accent, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp))
+                            } else {
+                                TextButton(onClick = { vm.connect(f.address) }) { Text("Connect") }
+                            }
                         }
                     }
                 }
@@ -112,7 +139,17 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
 
             item {
                 Card("2 · Test moves (slow)") {
-                    Text("Each tap moves for 0.6 s. Keep the phone mounted and clear space around it.", color = Color.Gray, fontSize = 12.sp)
+                    Text(
+                        "Easiest: Auto check. The gimbal moves a little right, left, up and down while the camera watches, " +
+                            "then fixes the directions by itself. Point the camera at something with detail first.",
+                        color = Color.Gray, fontSize = 12.sp,
+                    )
+                    Button(onClick = { vm.autoDirectionCheck() }) { Text("Auto direction check") }
+                    Text(
+                        "Direction checked: ${if (settings.directionChecked) "yes" else "not yet"}",
+                        color = if (settings.directionChecked) Accent else Warn, fontSize = 12.sp,
+                    )
+                    Text("Or test by hand: each tap moves for 0.6 s, then answers a question.", color = Color.Gray, fontSize = 12.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(10, 20).forEach { v ->
                             OutlinedButton(onClick = { vm.nudge(-v.toFloat(), 0f) }) { Text("◀ $v°/s") }
@@ -144,8 +181,9 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
                     if (a == null) {
                         Text("No status messages yet (expected: command set 04, id 05).", color = Color.Gray, fontSize = 12.sp)
                     } else {
-                        Mono("pitch %.1f  roll %.1f  yaw %.1f".format(a.pitch, a.roll, a.yaw))
-                        Mono("pan motor ${a.panMotor ?: "-"}  tilt motor ${a.tiltMotor ?: "-"}  limits ${a.limitFlags ?: "-"}  mode ${a.modeByte?.let { "0x%02X".format(it) } ?: "-"}")
+                        Mono("yaw %.1f  pitch %.1f  roll %.1f  (%s)".format(a.yaw, a.pitch, a.roll, if (a.fromQuat) "from quaternion" else "bytes 0-5"))
+                        Mono("b8 ${a.panMotor ?: "-"}  b20 ${a.tiltMotor ?: "-"}  flags ${a.limitFlags ?: "-"}  mode ${a.modeByte?.let { "0x%02X".format(it) } ?: "-"}")
+                        Text("Move the gimbal around and watch which numbers change. Updates about once a second.", color = Color.Gray, fontSize = 11.sp)
                         Mono("payload ${a.payloadSize} bytes, %.1f Hz".format(status.pushHz))
                     }
                     Mono("rx ${status.rxFrames}  tx ${status.txFrames}  crc errors ${status.crcErrors}  write fails ${status.writeFailures}")

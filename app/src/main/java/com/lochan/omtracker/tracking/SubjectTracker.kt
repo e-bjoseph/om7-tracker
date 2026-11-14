@@ -34,6 +34,8 @@ class SubjectTracker(private val context: Context, private val settings: Setting
     val debugFrame = MutableStateFlow<Bitmap?>(null)
     val histogram = MutableStateFlow<IntArray?>(null)
     val modelStatus = MutableStateFlow("Loading models…")
+    /** Whole-picture motion, used by the automatic direction check. */
+    val probe = MotionProbe()
 
     @Volatile var enabled = false
         private set
@@ -46,7 +48,9 @@ class SubjectTracker(private val context: Context, private val settings: Setting
     private var nano: NanoTracker? = null
     private var nanoTried = false
     private var gestureEngine: GestureEngine? = null
-    private var modelsGpu: Boolean? = null
+    private var detectFailures = 0
+    private var lastStatsNs = 0L
+    private var statsFrames = 0
 
     private var status = TrackStatus.IDLE
     private var box: NRect? = null
@@ -113,11 +117,7 @@ class SubjectTracker(private val context: Context, private val settings: Setting
     // ---------------------------------------------------------------- processing (tracker thread)
 
     private fun ensureModels(cfg: AppSettings) {
-        if (modelsGpu != cfg.gpuDelegate) {
-            detectors?.close()
-            detectors = Detectors(context, cfg.gpuDelegate)
-            modelsGpu = cfg.gpuDelegate
-        }
+        if (detectors == null) detectors = Detectors(context)
         if (!nanoTried) {
             nanoTried = true
             nano = NanoTracker(context).takeIf { it.available }
@@ -133,6 +133,7 @@ class SubjectTracker(private val context: Context, private val settings: Setting
     private fun process(bmp: Bitmap, tNs: Long) {
         val cfg = settings.value
         ensureModels(cfg)
+        if (probe.active) probe.onFrame(bmp)
         frameIndex++
         updateFps(tNs)
         val image = BitmapImageBuilder(bmp).build()
@@ -177,6 +178,7 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         if (cfg.histogram && frameIndex % 10L == 0L) histogram.value = computeHistogram(bmp)
         if (cfg.showTrackerView && frameIndex % 5L == 0L) debugFrame.value = debugCopy(bmp)
         publish(tNs, bmp.width, bmp.height, cfg)
+        logStats(tNs)
     }
 
     private fun runDetector(image: MPImage, subject: SubjectType, currentLabel: String): List<Det> {
@@ -189,9 +191,31 @@ class SubjectTracker(private val context: Context, private val settings: Setting
                 else -> d.objects(image)
             }
         } catch (t: Throwable) {
-            AppLog.w(TAG, "Detector failed", t)
+            // Detectors already catch and summarise model errors; this is only for anything unexpected.
+            if (detectFailures++ % 100 == 0) AppLog.w(TAG, "Detection step failed ($detectFailures)", t)
             emptyList()
         }
+    }
+
+    /** One line every 5 s while tracking is on, so a shared log shows how the tracker behaved. */
+    private fun logStats(tNs: Long) {
+        statsFrames++
+        if (!enabled && status == TrackStatus.IDLE) { lastStatsNs = tNs; statsFrames = 0; return }
+        if (lastStatsNs == 0L) lastStatsNs = tNs
+        val span = tNs - lastStatsNs
+        if (span < 5_000_000_000L) return
+        val nanoMs = nano?.takeAvgMs()?.takeIf { it >= 0 }?.let { ", nano %.0f ms".format(it) } ?: ""
+        val b = box
+        AppLog.i(
+            TAG,
+            "%s%s, %.1f fps, %s%s%s".format(
+                status, if (label.isNotEmpty()) " $label" else "", statsFrames * 1e9f / span,
+                detectors?.timings() ?: "no detectors", nanoMs,
+                if (b != null) ", box (%.2f, %.2f) %.2fx%.2f conf %.2f".format(b.cx, b.cy, b.w, b.h, conf) else "",
+            ),
+        )
+        lastStatsNs = tNs
+        statsFrames = 0
     }
 
     private fun trackStep(bmp: Bitmap, tNs: Long, detect: () -> List<Det>) {

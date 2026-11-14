@@ -77,7 +77,6 @@ fun SettingsPanel(vm: MainViewModel, s: AppSettings, onClose: () -> Unit) {
             item { SliderRow("Deadzone", s.deadzoneDeg, 0.5f..8f, "%.1f°") { v -> set { it.copy(deadzoneDeg = v) } } }
             item { Toggle("Follow up/down (tilt)", null, s.trackTilt) { v -> set { it.copy(trackTilt = v) } } }
             item { SliderRow("Latency compensation", s.latencyFactor, 0f..1.2f, "%.2f") { v -> set { it.copy(latencyFactor = v) } } }
-            item { Toggle("Use GPU for detection", "Turn off if tracking crashes or is slow", s.gpuDelegate) { v -> set { it.copy(gpuDelegate = v) } } }
             item { Toggle("Show detected objects", null, s.showDetections) { v -> set { it.copy(showDetections = v) } } }
             item { Toggle("Gesture control", "Palm = start/stop tracking, V sign = record. Uses more battery.", s.gestures) { v -> set { it.copy(gestures = v) } } }
             item { Toggle("V sign starts recording", null, s.gestureRecord) { v -> set { it.copy(gestureRecord = v) } } }

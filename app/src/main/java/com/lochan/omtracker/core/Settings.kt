@@ -45,7 +45,6 @@ data class AppSettings(
     val framingX: Float = 0.5f,
     val framingY: Float = 0.42f,
     val latencyFactor: Float = 0.8f,
-    val gpuDelegate: Boolean = true,
     val gestures: Boolean = false,
     val gestureRecord: Boolean = true,
     // Gimbal
@@ -56,6 +55,8 @@ data class AppSettings(
     val volumeKeyShutter: Boolean = true,
     val lastDevice: String? = null,
     val panMotorSign: Int = 0,
+    /** True once the automatic direction check (or the Lab test) has set invertPan/invertTilt. */
+    val directionChecked: Boolean = false,
     val tiltMotorSign: Int = 0,
     val analysisRotationOffset: Int = 0,
     // Lapse & pano
@@ -100,11 +101,12 @@ class SettingsStore(context: Context) {
         put("showTrackerView", s.showTrackerView)
         put("trackSpeed", s.trackSpeed.name); put("subject", s.subject.name); put("deadzoneDeg", s.deadzoneDeg.toDouble())
         put("trackTilt", s.trackTilt); put("framingX", s.framingX.toDouble()); put("framingY", s.framingY.toDouble())
-        put("latencyFactor", s.latencyFactor.toDouble()); put("gpuDelegate", s.gpuDelegate)
+        put("latencyFactor", s.latencyFactor.toDouble())
         put("gestures", s.gestures); put("gestureRecord", s.gestureRecord)
         put("invertPan", s.invertPan); put("invertTilt", s.invertTilt); put("maxSpeedDps", s.maxSpeedDps.toDouble())
         put("joystickSpeedDps", s.joystickSpeedDps.toDouble()); put("volumeKeyShutter", s.volumeKeyShutter)
         put("lastDevice", s.lastDevice ?: JSONObject.NULL); put("panMotorSign", s.panMotorSign)
+        put("directionChecked", s.directionChecked)
         put("tiltMotorSign", s.tiltMotorSign); put("analysisRotationOffset", s.analysisRotationOffset)
         put("lapseIntervalS", s.lapseIntervalS.toDouble()); put("hyperlapseFactor", s.hyperlapseFactor)
         put("motionAngleDeg", s.motionAngleDeg.toDouble()); put("motionDurationMin", s.motionDurationMin.toDouble())
@@ -133,7 +135,6 @@ class SettingsStore(context: Context) {
             framingX = f("framingX", d.framingX),
             framingY = f("framingY", d.framingY),
             latencyFactor = f("latencyFactor", d.latencyFactor),
-            gpuDelegate = j.optBoolean("gpuDelegate", d.gpuDelegate),
             gestures = j.optBoolean("gestures", d.gestures),
             gestureRecord = j.optBoolean("gestureRecord", d.gestureRecord),
             invertPan = j.optBoolean("invertPan", d.invertPan),
@@ -143,6 +144,7 @@ class SettingsStore(context: Context) {
             volumeKeyShutter = j.optBoolean("volumeKeyShutter", d.volumeKeyShutter),
             lastDevice = if (j.has("lastDevice") && !j.isNull("lastDevice")) j.getString("lastDevice") else null,
             panMotorSign = j.optInt("panMotorSign", d.panMotorSign),
+            directionChecked = j.optBoolean("directionChecked", d.directionChecked),
             tiltMotorSign = j.optInt("tiltMotorSign", d.tiltMotorSign),
             analysisRotationOffset = j.optInt("analysisRotationOffset", d.analysisRotationOffset),
             lapseIntervalS = f("lapseIntervalS", d.lapseIntervalS),

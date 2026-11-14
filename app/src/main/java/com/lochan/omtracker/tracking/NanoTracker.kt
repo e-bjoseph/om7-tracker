@@ -22,6 +22,8 @@ class NanoTracker(context: Context) {
     private var bgr: Mat? = null
     private var backbonePath = ""
     private var headPath = ""
+    private var timeNs = 0L
+    private var runs = 0
 
     init {
         available = try {
@@ -96,10 +98,13 @@ class NanoTracker(context: Context) {
     fun update(bmp: Bitmap): Pair<NRect, Float>? {
         val t = tracker ?: return null
         if (!isActive) return null
+        val t0 = System.nanoTime()
         return try {
             val img = toBgr(bmp)
             val r = Rect()
             val ok = t.update(img, r)
+            timeNs += System.nanoTime() - t0
+            runs++
             val score = t.trackingScore
             if (!ok || r.width <= 0 || r.height <= 0) {
                 null
@@ -115,4 +120,12 @@ class NanoTracker(context: Context) {
     }
 
     fun stop() { isActive = false }
+
+    /** Average update time in ms since the last call, or -1 if it didn't run. */
+    fun takeAvgMs(): Float {
+        val r = if (runs == 0) -1f else timeNs / 1e6f / runs
+        timeNs = 0L
+        runs = 0
+        return r
+    }
 }

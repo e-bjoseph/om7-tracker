@@ -137,6 +137,11 @@ class GimbalLink(private val context: Context) {
 
     fun connect(address: String) {
         handler.post {
+            val s = _info.value.state
+            if (address == wanted && gatt != null && (s == State.READY || s == State.CONNECTING || s == State.SETTING_UP)) {
+                AppLog.d(TAG, "Already ${if (s == State.READY) "connected" else "connecting"} to $address")
+                return@post
+            }
             stopScanInternal()
             wanted = address
             reconnectDelayMs = 1000

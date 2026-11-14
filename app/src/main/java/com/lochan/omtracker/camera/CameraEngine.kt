@@ -165,12 +165,15 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
             AppLog.w(TAG, "$fps fps not supported here, using 30")
             fps = 30
         }
+        // Lock video to a constant frame rate (e.g. 30–30) so the camera never drops to 15–24 fps indoors,
+        // which shows up as stutter. Slightly darker in very dim light, but every frame is evenly spaced.
+        val lock: Int? = if (isVideo && supportsFps(p, selector, fps)) fps else null
 
         val group = UseCaseGroup.Builder()
         val pv = when {
-            mode.isPhoto -> buildPreview(AspectRatio.RATIO_4_3, null, rot, 30)
-            mode.isLapse -> buildPreview(AspectRatio.RATIO_16_9, Size(3840, 2160), rot, 30)
-            else -> buildPreview(AspectRatio.RATIO_16_9, null, rot, fps)
+            mode.isPhoto -> buildPreview(AspectRatio.RATIO_4_3, null, rot, null)
+            mode.isLapse -> buildPreview(AspectRatio.RATIO_16_9, Size(3840, 2160), rot, null)
+            else -> buildPreview(AspectRatio.RATIO_16_9, null, rot, lock)
         }
         group.addUseCase(pv)
         when {
@@ -185,7 +188,7 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
             }
             mode.isLapse -> Unit
             else -> {
-                val vc = buildVideo(cfg, rot, fps)
+                val vc = buildVideo(cfg, rot, fps, lock)
                 videoCapture = vc
                 group.addUseCase(vc)
             }
@@ -213,25 +216,25 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
             )
         }
         applyManual(state.value.manual)
-        AppLog.i(TAG, "Bound $mode, lens=$lensFacing, rotation=$rot, fps=$fps")
+        AppLog.i(TAG, "Bound $mode, lens=$lensFacing, rotation=$rot, fps=$fps${if (lock != null) " (locked)" else ""}")
     }
 
-    private fun buildPreview(ratio: Int, size: Size?, rot: Int, fps: Int): Preview {
+    private fun buildPreview(ratio: Int, size: Size?, rot: Int, lockFps: Int?): Preview {
         val rs = ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy(ratio, AspectRatioStrategy.FALLBACK_RULE_AUTO))
         if (size != null) rs.setResolutionStrategy(ResolutionStrategy(size, ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
         val b = Preview.Builder().setResolutionSelector(rs.build()).setTargetRotation(rot)
         b.setPreviewStabilizationEnabled(false)
-        if (fps != 30) Camera2Interop.Extender(b).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
+        if (lockFps != null) Camera2Interop.Extender(b).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(lockFps, lockFps))
         return b.build()
     }
 
-    private fun buildVideo(cfg: AppSettings, rot: Int, fps: Int): VideoCapture<Recorder> {
+    private fun buildVideo(cfg: AppSettings, rot: Int, fps: Int, lockFps: Int?): VideoCapture<Recorder> {
         val quality = if (cfg.video.uhd) Quality.UHD else Quality.FHD
         val qs = QualitySelector.from(quality, FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD))
         val rb = Recorder.Builder().setQualitySelector(qs)
         if (cfg.highBitrate) rb.setTargetVideoEncodingBitRate(if (cfg.video.uhd) 80_000_000 else if (fps == 60) 40_000_000 else 24_000_000)
         val vb = VideoCapture.Builder(rb.build()).setTargetRotation(rot).setVideoStabilizationEnabled(false)
-        if (fps != 30) Camera2Interop.Extender(vb).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
+        if (lockFps != null) Camera2Interop.Extender(vb).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(lockFps, lockFps))
         return vb.build()
     }
 
