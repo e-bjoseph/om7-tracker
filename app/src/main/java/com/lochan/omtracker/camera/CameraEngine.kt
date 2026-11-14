@@ -8,6 +8,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.MeteringRectangle
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Range
 import android.util.Size
@@ -126,6 +127,8 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         private set
     @Volatile private var tanHalfLongBase = 0.62f
     @Volatile private var zoomRatio = 1f
+    @Volatile private var zoomTarget = 1f
+    @Volatile private var zoomTargetAtMs = 0L
     private var sensorOrientation = 90
 
     // ---------------------------------------------------------------- binding
@@ -301,10 +304,19 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
     fun setZoom(ratio: Float) {
         val s = state.value
         val r = if (s.maxZoom > s.minZoom) ratio.coerceIn(s.minZoom, s.maxZoom) else ratio
+        zoomTarget = r
+        zoomTargetAtMs = SystemClock.uptimeMillis()
         camera?.cameraControl?.setZoomRatio(r)
     }
 
-    fun zoomBy(factor: Float) = setZoom(zoomRatio * factor)
+    /**
+     * Multiplies the zoom. Calls in quick succession (a held zoom slider, 30 a second) build on the last ratio
+     * asked for: the camera reports its zoom a frame or two late, and building on that made zooming stutter.
+     */
+    fun zoomBy(factor: Float) {
+        val base = if (SystemClock.uptimeMillis() - zoomTargetAtMs < 300) zoomTarget else zoomRatio
+        setZoom(base * factor)
+    }
 
     fun focusAt(previewView: PreviewView, x: Float, y: Float, lock: Boolean) {
         val cam = camera ?: return

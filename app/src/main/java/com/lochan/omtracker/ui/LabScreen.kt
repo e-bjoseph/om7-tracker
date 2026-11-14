@@ -60,6 +60,7 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
     val status by vm.gimbal.status.collectAsStateWithLifecycle()
     val found by vm.link.found.collectAsStateWithLifecycle()
     val sigs by vm.buttons.sigs.collectAsStateWithLifecycle()
+    val om7 by vm.buttons.om7.collectAsStateWithLifecycle()
     val settings by vm.settings.flow.collectAsStateWithLifecycle()
     var rows by remember { mutableStateOf(emptyList<PacketMonitor.Row>()) }
     var logLines by remember { mutableStateOf(emptyList<String>()) }
@@ -228,19 +229,27 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
 
             item {
                 Card("4 · Gimbal buttons") {
-                    Text(
-                        "Lets the record button, trigger, switch button and zoom slider work in this app. Tap Set up and do what it says: about a minute.",
-                        color = Color.Gray, fontSize = 12.sp,
-                    )
+                    if (om7) {
+                        Text(
+                            "Osmo Mobile 7: its record button, trigger, switch button and zoom slider work without setup. " +
+                                "Zoom slider: push a little to zoom slowly, all the way to zoom fast.",
+                            color = Accent, fontSize = 12.sp,
+                        )
+                    } else {
+                        Text(
+                            "Lets the record button, trigger, switch button and zoom slider work in this app. Tap Set up and do what it says: about a minute.",
+                            color = Color.Gray, fontSize = 12.sp,
+                        )
+                    }
                     if (lastEvent.isNotEmpty()) Text("Last button: $lastEvent", color = Accent, fontSize = 12.sp)
                     val setup = ui.buttonSetup
-                    if (setup?.running != true) TextButton(onClick = { vm.setupButtons() }) { Text("Set up buttons") }
+                    if (!om7 && setup?.running != true) TextButton(onClick = { vm.setupButtons() }) { Text("Set up buttons") }
                     setup?.let { st ->
                         Text(st.prompt, color = Warn, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                         st.results.forEach { Text(it, color = Color.White, fontSize = 12.sp) }
                         if (!st.running) TextButton(onClick = { vm.closeButtonSetup() }) { Text("OK") }
                     }
-                    GimbalButton.entries.forEach { b ->
+                    if (!om7) GimbalButton.entries.forEach { b ->
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                             Column(Modifier.weight(1f)) {
                                 Text(b.label, color = Color.White, fontSize = 14.sp)

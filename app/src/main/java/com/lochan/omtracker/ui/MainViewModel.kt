@@ -61,6 +61,8 @@ import java.util.Date
 import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.sign
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -464,24 +466,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 3 -> setMode(if (_ui.value.mode == CaptureMode.PHOTO) CaptureMode.VIDEO else CaptureMode.PHOTO)
                 else -> Unit
             }
-            GimbalButton.ZOOM_IN -> engine.zoomBy(1.08f)
-            GimbalButton.ZOOM_OUT -> engine.zoomBy(1f / 1.08f)
+            GimbalButton.ZOOM_IN, GimbalButton.ZOOM_OUT -> Unit // zooms smoothly in gimbalButtonLoop
         }
     }
 
-    /** Finishes button press counts, and keeps zooming while the zoom slider is held. */
+    /**
+     * Finishes button press counts, and zooms smoothly while the zoom slider is pushed: about 1.4× a second
+     * when pushed a little (OM 7), 2.2× a second when pushed all the way, easing in and out over ~0.15 s.
+     */
     private suspend fun gimbalButtonLoop() {
-        var heldMs = 0
+        var speed = 0f
+        var last = SystemClock.uptimeMillis()
+        var zoomFrom = 0f
         while (true) {
-            delay(50)
+            delay(33)
+            val now = SystemClock.uptimeMillis()
+            val dt = ((now - last) / 1000f).coerceIn(0f, 0.2f)
+            last = now
             buttons.tick()
-            val zin = buttons.held(GimbalButton.ZOOM_IN)
-            val zout = buttons.held(GimbalButton.ZOOM_OUT)
-            if ((zin || zout) && _ui.value.buttonSetup?.running != true) {
-                heldMs += 50
-                if (heldMs > 300) engine.zoomBy(if (zin) 1.025f else 1f / 1.025f) // about 1.6× a second
-            } else {
-                heldMs = 0
+            // DynamicZoom drives the zoom itself.
+            val off = _ui.value.buttonSetup?.running == true || dolly.active
+            val target = if (off) 0f else buttons.zoomSpeed()
+            speed += (target - speed) * (dt / 0.15f).coerceAtMost(1f)
+            if (abs(speed) > 0.02f) {
+                if (zoomFrom == 0f) zoomFrom = engine.currentZoom()
+                engine.zoomBy(exp(speed * ZOOM_RATE_LN * dt))
+            } else if (target == 0f) {
+                speed = 0f
+                if (zoomFrom != 0f) {
+                    AppLog.d("Buttons", "Zoom slider: %.2f× → %.2f×".format(zoomFrom, engine.currentZoom()))
+                    zoomFrom = 0f
+                }
             }
         }
     }
@@ -834,6 +849,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun setupButtons(only: GimbalButton? = null) {
         if (_ui.value.buttonSetup?.running == true) return
+        if (buttons.om7.value) {
+            toast("Osmo Mobile 7: its buttons are built in, no setup needed")
+            return
+        }
         if (!link.isReady) toast("Gimbal not connected: only buttons that work like a keyboard can be found")
         viewModelScope.launch {
             val todo = setupSteps.filter { only == null || it.first == only }
@@ -933,8 +952,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             appendLine("== Settings ==")
             appendLine(settings.value.toString())
             appendLine()
-            appendLine("== Learned buttons ==")
-            buttons.sigs.value.forEach { (k, v) -> appendLine("$k: ${v.describe(::keyName)}") }
+            appendLine("== Buttons ==")
+            if (buttons.om7.value) appendLine("Osmo Mobile 7 layout (built in), zoom slider by its own decoder")
+            buttons.active().forEach { (k, v) -> appendLine("$k: ${v.describe(::keyName)}") }
+            if (buttons.om7.value && buttons.sigs.value.isNotEmpty()) appendLine("(learned, not used: ${buttons.sigs.value.size})")
             appendLine()
             appendLine("== Gimbal ==")
             appendLine(gimbal.status.value.toString())
@@ -979,6 +1000,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private const val PROBE_YAW = 20f
         private const val PROBE_PITCH = 15f
         private const val PROBE_MS = 600L
+        /** ln of the zoom slider's full-push rate: 2.2× a second. */
+        private val ZOOM_RATE_LN = ln(2.2f)
     }
 
     override fun onCleared() {

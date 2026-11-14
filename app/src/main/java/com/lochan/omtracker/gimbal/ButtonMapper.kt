@@ -12,27 +12,56 @@ import org.json.JSONObject
 
 fun keyName(code: Int): String = KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_")
 
-/** Maps the gimbal's own controls to app actions. What each one sends is learned on your unit in Gimbal Lab. */
+/**
+ * Maps the gimbal's own controls to app actions. An Osmo Mobile 7 uses its measured layout ([Om7Handle]);
+ * other gimbals use what was learned on the unit in Gimbal Lab.
+ */
 class ButtonMapper(context: Context) {
     private val prefs = context.getSharedPreferences("buttons", Context.MODE_PRIVATE)
     private val _sigs = MutableStateFlow(load())
+    /** What was learned in Gimbal Lab (not used on an Osmo Mobile 7). */
     val sigs: StateFlow<Map<GimbalButton, ButtonSig>> = _sigs
+    private val _om7 = MutableStateFlow(false)
+    /** The connected gimbal reported itself as an Osmo Mobile 7. */
+    val om7: StateFlow<Boolean> = _om7
     val events = MutableSharedFlow<ButtonMatcher.Press>(extraBufferCapacity = 16)
     private val matcher = ButtonMatcher()
     private val watch = HandleWatch()
+    @Volatile private var om7Zoom = 0f
+    @Volatile private var om7ZoomAtMs = 0L
     private var lastLogMs = 0L
     private var skipped = 0
 
+    /** The signatures in use: the OM 7's own layout, or the learned ones. */
+    fun active(): Map<GimbalButton, ButtonSig> = if (_om7.value) Om7Handle.buttons else _sigs.value
+
     fun onFrame(f: DumlFrame) {
+        if (f.cmdSet == 0x04 && f.cmdId == 0x1C && f.payload.isNotEmpty()) {
+            val isOm7 = (f.payload[0].toInt() and 0xFF) == Om7Handle.TYPE
+            if (isOm7 != _om7.value) {
+                _om7.value = isOm7
+                AppLog.i("Buttons", if (isOm7) "Osmo Mobile 7: using its button layout" else "Gimbal type 0x%02X: using learned buttons".format(f.payload[0].toInt() and 0xFF))
+            }
+        }
         watch.onFrame(f)?.let { logHandle(it) }
-        val presses = synchronized(matcher) { matcher.onFrame(f, _sigs.value, SystemClock.elapsedRealtimeNanos()) }
+        val now = SystemClock.elapsedRealtimeNanos()
+        val presses = synchronized(matcher) {
+            if (_om7.value && Om7Handle.isHandle(f)) {
+                om7Zoom = Om7Handle.zoom(f.payload)
+                om7ZoomAtMs = SystemClock.uptimeMillis()
+                // A double press or hold of the trigger (recentre, lock) is the gimbal's, not a tracking toggle.
+                if (Om7Handle.triggerGesture(f.payload)) matcher.block(GimbalButton.TRIGGER, now + 1_000_000_000L)
+            }
+            matcher.onFrame(f, active(), now)
+        }
         presses.forEach { emit(it) }
     }
 
-    /** True if this key is one of the gimbal's learned controls. */
+    /** True if this key is one of the gimbal's controls. */
     fun onKey(keyCode: Int): Boolean {
-        if (_sigs.value.values.none { it.keyCode == keyCode }) return false
-        synchronized(matcher) { matcher.onKey(keyCode, _sigs.value, SystemClock.elapsedRealtimeNanos()) }.forEach { emit(it) }
+        val sigs = active()
+        if (sigs.values.none { it.keyCode == keyCode }) return false
+        synchronized(matcher) { matcher.onKey(keyCode, sigs, SystemClock.elapsedRealtimeNanos()) }.forEach { emit(it) }
         return true
     }
 
@@ -40,6 +69,15 @@ class ButtonMapper(context: Context) {
     fun tick() = synchronized(matcher) { matcher.tick(SystemClock.elapsedRealtimeNanos()) }.forEach { emit(it) }
 
     fun held(b: GimbalButton) = synchronized(matcher) { matcher.held(b) }
+
+    /** Zoom slider, -1..1: the sign is the direction, 1 = pushed all the way (OM 7: 0.4 = pushed a little). */
+    fun zoomSpeed(): Float = when {
+        // No fresh report (link lost while pushed): stop rather than keep zooming.
+        _om7.value -> if (SystemClock.uptimeMillis() - om7ZoomAtMs < 300) om7Zoom else 0f
+        held(GimbalButton.ZOOM_IN) -> 1f
+        held(GimbalButton.ZOOM_OUT) -> -1f
+        else -> 0f
+    }
 
     private fun emit(p: ButtonMatcher.Press) {
         AppLog.d("Buttons", "Gimbal button: ${p.button}" + if (p.count > 1) " ×${p.count}" else "")

@@ -95,6 +95,9 @@ object ButtonAnalysis {
 
     private fun byteCandidates(f0: DumlFrame, base: List<DumlFrame>, frames: List<DumlFrame>, i: Int, out: MutableList<Candidate>) {
         if (f0.cmdSet == 0x04 && f0.cmdId == 0x57 && i < 4) return // the joystick: a thumb resting on it isn't a button
+        // Slow status messages (attitude, battery: 1–2 a second) drift on their own; a few seconds of rest can't
+        // show that, so only messages sent often enough to be control reports are used.
+        if (base.size < 10) return
         val rest = base.mapNotNull { it.payload.getOrNull(i)?.toInt()?.and(0xFF) }.toSet()
         if (rest.size != 1) return
         val r = rest.first()
@@ -105,13 +108,16 @@ object ButtonAnalysis {
         fun add(sig: ButtonSig, bonus: Float) {
             out += Candidate(sig, score + bonus, n)
         }
+        // A few fixed values look like bits in a bit field (several controls can share the byte: on the OM 7 the
+        // zoom slider and the switch button do); many different values look like a slider's position.
+        val analog = eps.flatten().toSet().size >= 3
         // Bits that came on in every press: a button in a bit field.
         val on = eps.fold(0xFF) { acc, ep -> acc and ep.fold(0) { a, v -> a or (v and r.inv() and 0xFF) } }
-        if (on != 0) add(ButtonSig(f0.sender, f0.cmdSet, f0.cmdId, i, on, mask = on), 8f)
+        if (on != 0) add(ButtonSig(f0.sender, f0.cmdSet, f0.cmdId, i, on, mask = on), if (analog) 6f else 10f)
         // A byte resting at 0 that swings the same way every time: a slider or stick direction.
         if (r == 0) {
             val dirs = eps.map { ep -> ep.sumOf { v -> v.toByte().toInt() }.sign }
-            if (dirs[0] != 0 && dirs.all { it == dirs[0] }) add(ButtonSig(f0.sender, f0.cmdSet, f0.cmdId, i, 0, sign = dirs[0]), 10f)
+            if (dirs[0] != 0 && dirs.all { it == dirs[0] }) add(ButtonSig(f0.sender, f0.cmdSet, f0.cmdId, i, 0, sign = dirs[0]), if (analog) 10f else 6f)
         }
         // Otherwise the value it most often had while pressed.
         val top = eps.flatten().groupingBy { it }.eachCount().maxByOrNull { it.value }!!.key
@@ -190,8 +196,17 @@ class ButtonMatcher(private val gapNs: Long = 400_000_000L, private val holdNs: 
     }
 
     private val states = HashMap<GimbalButton, State>()
+    private val blockedUntil = HashMap<GimbalButton, Long>()
 
     private fun instant(b: GimbalButton) = b == GimbalButton.ZOOM_IN || b == GimbalButton.ZOOM_OUT
+
+    private fun blocked(b: GimbalButton, now: Long) = now < (blockedUntil[b] ?: Long.MIN_VALUE)
+
+    /** Ignores [b] until [untilNs] and drops a press already being counted (e.g. the start of a double press). */
+    fun block(b: GimbalButton, untilNs: Long) {
+        blockedUntil[b] = untilNs
+        states[b]?.count = 0
+    }
 
     fun held(b: GimbalButton) = states[b]?.down == true
 
@@ -211,7 +226,7 @@ class ButtonMatcher(private val gapNs: Long = 400_000_000L, private val holdNs: 
                 if (instant(b)) out += Press(b, 1)
             } else if (!p && st.down) {
                 st.down = false
-                if (!instant(b)) {
+                if (!instant(b) && !blocked(b, now)) {
                     if (now - st.downAt <= holdNs) {
                         st.count++
                         st.upAt = now
@@ -231,6 +246,7 @@ class ButtonMatcher(private val gapNs: Long = 400_000_000L, private val holdNs: 
     }
 
     private fun tap(b: GimbalButton, st: State, now: Long, out: MutableList<Press>) {
+        if (blocked(b, now)) return
         if (instant(b)) {
             out += Press(b, 1)
         } else {
@@ -250,6 +266,39 @@ class ButtonMatcher(private val gapNs: Long = 400_000_000L, private val holdNs: 
         }
         return out
     }
+}
+
+/**
+ * The Osmo Mobile 7's controls in its handle message (04/57, bytes 4–7), measured on a unit with the guided
+ * setup (0.4.3 log). It reports itself as gimbal type 0x6A (message 04/1C).
+ *  - byte 4: 0x01 always on; 0x10 trigger pressed once (the gimbal decides); 0x20/0x40 its other trigger
+ *    gestures (double press, hold…: recentre, lock), which it handles itself; 0x80 zoom slider pushed fully up.
+ *  - byte 5: 0x03 zoom slider a little up, 0x04 a little down, 0x18 fully down; 0x20 switch button.
+ *  - byte 6: 0x08 record button.
+ */
+object Om7Handle {
+    const val TYPE = 0x6A
+
+    val buttons = mapOf(
+        GimbalButton.RECORD to ButtonSig(0x27, 0x04, 0x57, 6, 0x08, mask = 0x08),
+        GimbalButton.TRIGGER to ButtonSig(0x27, 0x04, 0x57, 4, 0x10, mask = 0x10),
+        GimbalButton.SWITCH to ButtonSig(0x27, 0x04, 0x57, 5, 0x20, mask = 0x20),
+    )
+
+    fun isHandle(f: DumlFrame) = f.cmdSet == 0x04 && f.cmdId == 0x57 && f.payload.size >= 7
+
+    /** Zoom slider: 1 fully up (zoom in fast), 0.4 a little up, -0.4 a little down, -1 fully down, 0 at rest. */
+    fun zoom(p: ByteArray): Float {
+        if (p.size < 6) return 0f
+        val b4 = p[4].toInt() and 0xFF
+        val b5 = p[5].toInt() and 0xFF
+        val up = if (b4 and 0x80 != 0) 1f else if (b5 and 0x03 != 0) 0.4f else 0f
+        val down = if (b5 and 0x18 != 0) 1f else if (b5 and 0x04 != 0) 0.4f else 0f
+        return up - down
+    }
+
+    /** One of the trigger's other gestures (double press, hold), which the gimbal acts on by itself. */
+    fun triggerGesture(p: ByteArray) = p.size > 4 && (p[4].toInt() and 0x60) != 0
 }
 
 /**

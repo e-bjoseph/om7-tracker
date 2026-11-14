@@ -6,6 +6,7 @@ import com.lochan.omtracker.gimbal.ButtonSig
 import com.lochan.omtracker.gimbal.DumlFrame
 import com.lochan.omtracker.gimbal.GimbalButton
 import com.lochan.omtracker.gimbal.HandleWatch
+import com.lochan.omtracker.gimbal.Om7Handle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -37,8 +38,9 @@ class ButtonLogicTest {
 
     @Test
     fun twoWayZoomSliderIsOneSignedByte() {
-        val up = presses(handle(aux = 6), handle(aux = 7), handle(aux = 6))
-        val down = presses(handle(aux = -6), handle(aux = -7), handle(aux = -6))
+        // Many different values: a slider position, read by its sign.
+        val up = presses(handle(aux = 5), handle(aux = 6), handle(aux = 7))
+        val down = presses(handle(aux = -5), handle(aux = -6), handle(aux = -7))
         val base = rest(50)
         val picked = ButtonAnalysis.choose(
             listOf(
@@ -124,5 +126,44 @@ class ButtonLogicTest {
         w.onFrame(handle(0x0061, x = -300))
         val line = w.onFrame(handle(0x0061))
         assertTrue(line!!.contains("x -300"))
+    }
+    /** The OM 7's bytes 4 and 5 as measured: [b4, b5]. */
+    private fun om7(b4: Int, b5: Int = 0, b6: Int = 0) =
+        DumlFrame(0x27, 0x02, seq++, 0x40, 0x04, 0x57, byteArrayOf(0, 0, 0, 0, b4.toByte(), b5.toByte(), b6.toByte(), 0), ByteArray(0))
+
+    @Test
+    fun om7ZoomSliderHasTwoSpeedsEachWay() {
+        assertEquals(0f, Om7Handle.zoom(om7(0x01).payload), 0f)
+        assertEquals(1f, Om7Handle.zoom(om7(0x81).payload), 0f)
+        assertEquals(0.4f, Om7Handle.zoom(om7(0x01, 0x03).payload), 1e-6f)
+        assertEquals("fully up while still touching the first step", 1f, Om7Handle.zoom(om7(0x81, 0x03).payload), 0f)
+        assertEquals(-0.4f, Om7Handle.zoom(om7(0x01, 0x04).payload), 1e-6f)
+        assertEquals(-1f, Om7Handle.zoom(om7(0x01, 0x18).payload), 0f)
+        assertEquals(-1f, Om7Handle.zoom(om7(0x01, 0x1C).payload), 0f)
+        assertEquals("switch button isn't zoom", 0f, Om7Handle.zoom(om7(0x01, 0x20).payload), 0f)
+    }
+
+    @Test
+    fun om7TriggerDoublePressDoesNotToggleTracking() {
+        val m = ButtonMatcher()
+        val ms = 1_000_000L
+        var t = 0L
+        val got = ArrayList<ButtonMatcher.Press>()
+        fun feed(f: DumlFrame) {
+            t += 55 * ms
+            if (Om7Handle.triggerGesture(f.payload)) m.block(GimbalButton.TRIGGER, t + 1000 * ms)
+            got += m.onFrame(f, Om7Handle.buttons, t)
+        }
+        // As logged: 61, back to rest, 71 almost a second later, rest.
+        feed(om7(0x01)); feed(om7(0x61)); repeat(16) { feed(om7(0x01)) }; feed(om7(0x71)); repeat(20) { feed(om7(0x01)) }
+        assertTrue(got.isEmpty())
+        // A plain single press still counts, and record and switch are separate.
+        feed(om7(0x11)); repeat(10) { feed(om7(0x01)) }
+        feed(om7(0x01, 0x20)); repeat(10) { feed(om7(0x01)) }
+        feed(om7(0x01, 0, 0x08)); repeat(10) { feed(om7(0x01)) }
+        assertEquals(
+            listOf(GimbalButton.TRIGGER, GimbalButton.SWITCH, GimbalButton.RECORD).map { ButtonMatcher.Press(it, 1) },
+            got,
+        )
     }
 }
