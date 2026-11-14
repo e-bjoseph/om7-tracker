@@ -1,9 +1,11 @@
 package com.lochan.omtracker
 
 import com.lochan.omtracker.control.CommandHistory
+import com.lochan.omtracker.control.RunawayCheck
 import com.lochan.omtracker.control.RunawayGuard
 import com.lochan.omtracker.control.softDeadzone
 import com.lochan.omtracker.control.towardZero
+import com.lochan.omtracker.gimbal.GimbalCmd
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -77,5 +79,36 @@ class ControlMathTest {
     fun guardIgnoresSubjectSwitchJumps() {
         // Correct turning, but at 1.2 s the detector jumps to someone 15° further along.
         assertFalse(simulateGuard { s -> 5f - 20f * s + if (s > 1.2f) 15f else 0f })
+    }
+    /** Feeds a check 30 fps frames of the subject's angle; returns the verdict (or WATCHING after 2 s). */
+    private fun runCheck(deg: (Float) -> Float): RunawayCheck.Verdict {
+        val c = RunawayCheck()
+        c.start(0L)
+        for (i in 0 until 60) {
+            val tNs = i * 33_333_333L
+            val v = c.onFrame(tNs, deg(tNs / 1e9f))
+            if (v != RunawayCheck.Verdict.WATCHING) return v
+        }
+        return RunawayCheck.Verdict.WATCHING
+    }
+
+    @Test
+    fun pauseCheckTellsReversedAxisFromFastSubject() {
+        // Reversed axis: once the gimbal holds still (after ~0.3 s of coasting) the subject stays put.
+        assertEquals(RunawayCheck.Verdict.OURS, runCheck { s -> 10f + 20f * minOf(s, 0.3f) })
+        // Small box jitter while still is not movement.
+        assertEquals(RunawayCheck.Verdict.OURS, runCheck { s -> 10f + if ((s * 30).toInt() % 2 == 0) 0.8f else -0.8f })
+        // A fast subject keeps going while we hold still: it was just fast.
+        assertEquals(RunawayCheck.Verdict.SUBJECT_MOVED, runCheck { s -> 10f + 25f * s })
+        // One detector jump of 12° while still doesn't count as movement.
+        assertEquals(RunawayCheck.Verdict.OURS, runCheck { s -> 10f + if (s > 0.5f) 12f else 0f })
+    }
+
+    @Test
+    fun selfieCameraFlipsTiltOnly() {
+        assertEquals(1f to 1f, GimbalCmd.viewSigns(invertPan = false, invertTilt = false, frontCamera = false))
+        assertEquals(1f to -1f, GimbalCmd.viewSigns(invertPan = false, invertTilt = false, frontCamera = true))
+        assertEquals(-1f to 1f, GimbalCmd.viewSigns(invertPan = true, invertTilt = true, frontCamera = true))
+        assertEquals(1f to -1f, GimbalCmd.viewSigns(invertPan = false, invertTilt = true, frontCamera = false))
     }
 }

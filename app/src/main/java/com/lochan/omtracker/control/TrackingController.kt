@@ -39,6 +39,10 @@ class TrackingController(
 
     private val yawGuard = RunawayGuard()
     private val pitchGuard = RunawayGuard()
+    private val pause = RunawayCheck()
+    private var pauseAxis = 0
+    private var pauseWhy = ""
+    private var primeD = true // skip the derivative on the first frame after a (re)start: no kick
     // Pan commanded since the subject was last near the centre (second safety net, see guard()).
     private var offCentreTurn = 0f
     private var lastGuardNs = 0L
@@ -53,12 +57,14 @@ class TrackingController(
         if (!tracker.enabled || t.status != TrackStatus.TRACKING || t.box == null || !fresh || t.frameW <= 0 || t.frameH <= 0) {
             yawGuard.reset()
             pitchGuard.reset()
+            pause.cancel()
             offCentreTurn = 0f
             lastGuardNs = 0L
             return easeToZero(sp.accel * dt)
         }
 
         val (thX, thY) = tanHalves(t, tanHalfLong())
+        if (pause.active) return holdForCheck(t, thX, thY)
         val angX = atanDeg((2f * t.aimX - 1f) * thX) - atanDeg((2f * cfg.framingX - 1f) * thX)
         val angY = atanDeg((2f * t.aimY - 1f) * thY) - atanDeg((2f * cfg.framingY - 1f) * thY)
         val turned = gimbal.rotationSince(t.frameNanos)
@@ -73,8 +79,14 @@ class TrackingController(
                 return floatArrayOf(0f, 0f)
             }
             val fdt = if (lastFrameNs == 0L) 0.033f else ((t.frameNanos - lastFrameNs) / 1e9f).coerceIn(0.01f, 0.3f)
-            dYaw = 0.6f * dYaw + 0.4f * ((eYaw - prevErrYaw) / fdt)
-            dPitch = 0.6f * dPitch + 0.4f * ((ePitch - prevErrPitch) / fdt)
+            if (primeD) {
+                primeD = false
+                dYaw = 0f
+                dPitch = 0f
+            } else {
+                dYaw = 0.6f * dYaw + 0.4f * ((eYaw - prevErrYaw) / fdt)
+                dPitch = 0.6f * dPitch + 0.4f * ((ePitch - prevErrPitch) / fdt)
+            }
             prevErrYaw = eYaw
             prevErrPitch = ePitch
             lastFrameNs = t.frameNanos
@@ -91,8 +103,9 @@ class TrackingController(
     }
 
     /**
-     * Runaway check on each new frame: if an axis turns away from the subject, stop tracking (the gimbal must not
-     * keep spinning away) and let the app re-run the direction check. Returns true if it stopped.
+     * Runaway check on each new frame: if an axis seems to turn away from the subject, hold still and check
+     * (see RunawayCheck); a confirmed runaway stops tracking so the app can re-run the direction check.
+     * Returns true if it stopped or started a check.
      */
     private fun guard(t: TargetState, thX: Float, thY: Float): Boolean {
         val f = t.frameNanos
@@ -102,15 +115,25 @@ class TrackingController(
         val now = gimbal.rotationSince(f - lag)
         fun turned(ref: Long, axis: Int) = gimbal.rotationSince(ref - lag)[axis] - now[axis]
         var why: String? = null
+        var axis = -1
         yawGuard.reference(f)?.let { (rt, rc) ->
             val drift = yawGuard.driftSince(rc)
             val u = turned(rt, 0)
-            if (yawGuard.check(drift, u)) why = "Pan: turned %.0f° but the subject drifted %.0f° the same way".format(u, drift)
+            if (yawGuard.check(drift, u)) { why = "Pan: turned %.0f° but the subject drifted %.0f° the same way".format(u, drift); axis = 0 }
         }
         if (why == null && settings.value.trackTilt) pitchGuard.reference(f)?.let { (rt, rc) ->
             val drift = pitchGuard.driftSince(rc)
             val u = turned(rt, 1)
-            if (pitchGuard.check(drift, u)) why = "Tilt: turned %.0f° but the subject drifted %.0f° the same way".format(u, drift)
+            if (pitchGuard.check(drift, u)) { why = "Tilt: turned %.0f° but the subject drifted %.0f° the same way".format(u, drift); axis = 1 }
+        }
+        why?.let {
+            AppLog.i("Track", "Check: $it. Holding still for a moment to see whether the subject keeps moving")
+            pauseAxis = axis
+            pauseWhy = it
+            pause.start(f)
+            cmdYaw = 0f
+            cmdPitch = 0f
+            return true
         }
         // Second net: lots of panning while the subject never gets near the centre means something is off
         // (a reversed axis whose subject is stuck at the frame edge, or a latch onto something that can't be centred).
@@ -120,17 +143,41 @@ class TrackingController(
             offCentreTurn = if (abs(ax) < 15f) 0f else offCentreTurn + step
         }
         lastGuardNs = f
-        if (why == null && abs(offCentreTurn) > 150f) why = "Pan: turned %.0f° without the subject getting near the centre".format(offCentreTurn)
-        val reason = why ?: return false
+        if (abs(offCentreTurn) <= 150f) return false
+        stop("Pan: turned %.0f° without the subject getting near the centre".format(offCentreTurn))
+        return true
+    }
+
+    /** While RunawayCheck watches: keep the gimbal still, then stop (really reversed) or carry on (just fast). */
+    private fun holdForCheck(t: TargetState, thX: Float, thY: Float): FloatArray {
+        cmdYaw = 0f
+        cmdPitch = 0f
+        if (t.frameNanos == lastFrameNs) return floatArrayOf(0f, 0f)
+        lastFrameNs = t.frameNanos
+        val deg = if (pauseAxis == 0) atanDeg((2f * t.aimX - 1f) * thX) else -atanDeg((2f * t.aimY - 1f) * thY)
+        when (pause.onFrame(t.frameNanos, deg)) {
+            RunawayCheck.Verdict.OURS -> stop("$pauseWhy, and it stayed put while the gimbal held still")
+            RunawayCheck.Verdict.SUBJECT_MOVED -> {
+                AppLog.i("Track", "False alarm: the subject kept moving (%.0f° while we held still), it was just fast. Carrying on".format(pause.moved))
+                yawGuard.reset()
+                pitchGuard.reset()
+                primeD = true
+            }
+            RunawayCheck.Verdict.WATCHING -> Unit
+        }
+        return floatArrayOf(0f, 0f)
+    }
+
+    private fun stop(reason: String) {
         AppLog.w("Track", "Stopping: $reason")
         yawGuard.reset()
         pitchGuard.reset()
+        pause.cancel()
         offCentreTurn = 0f
         lastGuardNs = 0L
         cmdYaw = 0f
         cmdPitch = 0f
-        onRunaway?.invoke(reason)
-        return true
+        onRunaway?.invoke(reason.substringBefore(", and it"))
     }
 
     private fun easeToZero(step: Float): FloatArray? {
@@ -140,6 +187,7 @@ class TrackingController(
             lastFrameNs = 0L
             dYaw = 0f
             dPitch = 0f
+            primeD = true
             debug = ""
             return null
         }

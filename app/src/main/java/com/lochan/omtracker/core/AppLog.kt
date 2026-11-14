@@ -1,6 +1,9 @@
 package com.lochan.omtracker.core
 
+import android.content.ContentValues
 import android.content.Context
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -40,11 +43,29 @@ object AppLog {
 
     fun snapshot(maxLines: Int = MAX_LINES): List<String> = synchronized(lines) { lines.toList().takeLast(maxLines) }
 
+    /** The header plus the log as one text. */
+    fun text(header: String, maxLines: Int = MAX_LINES): String =
+        header + "\n\n===== LOG =====\n" + snapshot(maxLines).joinToString("\n")
+
+    private fun fileName() = "omtracker-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".txt"
+
+    /** A private copy for the share sheet. */
     fun export(context: Context, header: String): File {
         val dir = File(context.cacheDir, "logs").apply { mkdirs() }
-        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        val file = File(dir, "omtracker-$stamp.txt")
-        file.writeText(header + "\n\n===== LOG =====\n" + snapshot().joinToString("\n"))
-        return file
+        return File(dir, fileName()).apply { writeText(text(header)) }
+    }
+
+    /** Saves into Download/OM Tracker (no permission needed on Android 10+) and returns the file name. */
+    fun saveToDownloads(context: Context, header: String): String {
+        val name = fileName()
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/OM Tracker")
+        }
+        val r = context.contentResolver
+        val uri = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error("Downloads isn't available")
+        (r.openOutputStream(uri) ?: error("Can't write to Downloads")).use { it.write(text(header).toByteArray()) }
+        return name
     }
 }

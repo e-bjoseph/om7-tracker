@@ -2,6 +2,8 @@ package com.lochan.omtracker.ui
 
 import android.Manifest
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -125,6 +127,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun bindCamera(owner: LifecycleOwner, pv: PreviewView) {
         previewRef = WeakReference(pv)
+        gimbal.frontCamera = _ui.value.lensFacing == CameraSelector.LENS_FACING_FRONT
         engine.bind(owner, pv, _ui.value.mode, _ui.value.lensFacing)
     }
 
@@ -331,9 +334,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val a = freshAttitude() ?: return "No status from the gimbal. Double-press the trigger to recentre."
             val pm = a.panMotor ?: return "Pan angle not available. Double-press the trigger to recentre."
             if (abs(pm) > 150f) return "Pan angle looks odd (%.0f°). Double-press the trigger to recentre.".format(pm)
-            val cfg = settings.value
-            val yaw = -pm * cfg.panMotorSign * (if (cfg.invertPan) -1f else 1f) // degrees to turn, + = right
-            val pitch = if (a.fromQuat) -a.pitch else 0f // degrees to tilt, + = up, back to level
+            // In gimbal terms, pre-multiplied by the view signs that sendSpeed applies again (they cancel out).
+            val (ps, ts) = gimbal.viewSigns()
+            val yaw = -pm * settings.value.panMotorSign * ps // degrees to turn, + = right
+            val pitch = (if (a.fromQuat) -a.pitch else 0f) * ts // degrees to tilt, + = up, back to level
             if (abs(yaw) < 2f && abs(pitch) < 2f) return if (pass == 0) "Already centred" else "Centred"
             val secs = (maxOf(abs(yaw), abs(pitch)) / 40f).coerceAtLeast(0.4f)
             AppLog.i("Gimbal", "Recentre pass %d: turn %+.1f°, tilt %+.1f° over %.1f s (pan joint %.1f, pitch %.1f)".format(pass + 1, yaw, pitch, secs, pm, a.pitch))
@@ -443,8 +447,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val before = gimbal.attitude
         val snap = monitor.snapshot()
         val cfg = settings.value
+        val (ps, ts) = gimbal.viewSigns(cfg)
         lastNudge = yawDps to pitchDps
-        AppLog.i("Lab", "Nudge: yaw %.0f, pitch %.0f °/s for 0.6 s (invert pan %b, tilt %b)".format(yawDps, pitchDps, cfg.invertPan, cfg.invertTilt))
+        AppLog.i("Lab", "Nudge: yaw %.0f, pitch %.0f °/s for 0.6 s (invert pan %b, tilt %b, selfie camera %b)".format(yawDps, pitchDps, cfg.invertPan, cfg.invertTilt, gimbal.frontCamera))
         gimbal.nudge(yawDps, pitchDps, 600)
         viewModelScope.launch {
             // Wait for a status push that arrived after the move settled (they come about once a second).
@@ -457,7 +462,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 delay(100)
             }
             logNudgeResult(before, after, snap)
-            learnMotorSign(before, after, yawDps, pitchDps, cfg.invertPan, cfg.invertTilt)
+            learnMotorSign(before, after, yawDps * ps, pitchDps * ts)
             val q = when {
                 yawDps > 0 -> "Did the camera turn RIGHT?"
                 yawDps < 0 -> "Did the camera turn LEFT?"
@@ -484,21 +489,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         monitor.diffSince(snap).forEach { AppLog.d("Lab", it) }
     }
 
-    private fun learnMotorSign(
-        before: Attitude?,
-        after: Attitude?,
-        yaw: Float,
-        pitch: Float,
-        invPan: Boolean,
-        invTilt: Boolean,
-    ) {
+    /** [raw] yaw/pitch = the speeds the gimbal actually got (after the view signs). */
+    private fun learnMotorSign(before: Attitude?, after: Attitude?, rawYaw: Float, rawPitch: Float) {
         if (before == null || after == null) return
         val bp = before.panMotor
         val ap = after.panMotor
-        if (yaw != 0f && bp != null && ap != null) {
+        if (rawYaw != 0f && bp != null && ap != null) {
             val d = ap - bp
             if (abs(d) > 2f) {
-                val raw = if (invPan) -yaw else yaw
+                val raw = rawYaw
                 val s = if (d * raw > 0) 1 else -1
                 settings.update { it.copy(panMotorSign = s) }
                 AppLog.i("Lab", "Pan motor moved %.1f° for raw yaw %.0f → sign %d".format(d, raw, s))
@@ -506,10 +505,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         val bt = before.tiltMotor
         val at = after.tiltMotor
-        if (pitch != 0f && bt != null && at != null) {
+        if (rawPitch != 0f && bt != null && at != null) {
             val d = at - bt
             if (abs(d) > 2f) {
-                val raw = if (invTilt) -pitch else pitch
+                val raw = rawPitch
                 val s = if (d * raw > 0) 1 else -1
                 settings.update { it.copy(tiltMotorSign = s) }
                 AppLog.i("Lab", "Tilt motor moved %.1f° for raw pitch %.0f → sign %d".format(d, raw, s))
@@ -726,9 +725,45 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cancelLearn() = _ui.update { it.copy(learn = null) }
 
-    fun exportLog(context: Context) {
+    /** Saves the log to Download/OM Tracker, so it can be attached to any chat (sharing to Claude opens a new one). */
+    fun saveLog(context: Context) = logAction("Save") {
+        val name = AppLog.saveToDownloads(context, logHeader())
+        toast("Saved to Download/OM Tracker/$name. In the chat, tap + and attach it.")
+    }
+
+    fun copyLog(context: Context) = logAction("Copy") {
+        val cm = context.getSystemService(ClipboardManager::class.java) ?: error("No clipboard")
+        cm.setPrimaryClip(ClipData.newPlainText("OM Tracker log", AppLog.text(logHeader(), maxLines = 1500)))
+        toast("Log copied. Paste it into the chat.")
+    }
+
+    fun exportLog(context: Context) = logAction("Share") {
+        val file = AppLog.export(context, logHeader())
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, file.name)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(send, "Share the log"))
+    }
+
+    /** Runs a log export; once the log (which includes any crash report) is out, the crash report is cleared. */
+    private fun logAction(what: String, block: () -> Unit) {
+        try {
+            block()
+            appRef.crashFile.let { if (it.exists()) it.delete() }
+            _ui.update { it.copy(crashed = false) }
+        } catch (t: Throwable) {
+            AppLog.e("Lab", "$what failed", t)
+            toast("$what failed: ${t.message}")
+        }
+    }
+
+    private fun logHeader(): String {
         val crash = appRef.crashFile
-        val header = buildString {
+        return buildString {
             appendLine("OM Tracker ${BuildConfig.VERSION_NAME}")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
             appendLine()
@@ -741,6 +776,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             appendLine("== Gimbal ==")
             appendLine(gimbal.status.value.toString())
             appendLine("Writes ${link.writes.get()}, write failures ${link.writeFailures.get()}, notifications ${link.notifications.get()}")
+            appendLine("Camera: ${if (gimbal.frontCamera) "selfie (tilt flipped)" else "back"}")
             appendLine()
             appendLine("== Packets ==")
             monitor.rows().forEach { appendLine(it.describe()) }
@@ -757,22 +793,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 appendLine("== LAST CRASH ==")
                 appendLine(crash.readText())
             }
-        }
-        try {
-            val file = AppLog.export(context, header)
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
-            val send = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, file.name)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            context.startActivity(Intent.createChooser(send, "Share the log"))
-            if (crash.exists()) crash.delete()
-            _ui.update { it.copy(crashed = false) }
-        } catch (t: Throwable) {
-            AppLog.e("Lab", "Export failed", t)
-            toast("Export failed: ${t.message}")
         }
     }
 

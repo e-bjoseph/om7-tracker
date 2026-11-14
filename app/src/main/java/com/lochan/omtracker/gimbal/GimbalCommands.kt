@@ -38,6 +38,14 @@ object GimbalCmd {
         return b
     }
 
+    /**
+     * Multipliers from a camera-view command (+yaw = picture turns right, +pitch = picture tilts up) to the gimbal.
+     * The selfie camera looks the opposite way to the back camera, so the gimbal's "tilt up" points it down:
+     * its tilt flips. Pan doesn't: turning clockwise turns every camera to its own right.
+     */
+    fun viewSigns(invertPan: Boolean, invertTilt: Boolean, frontCamera: Boolean): Pair<Float, Float> =
+        (if (invertPan) -1f else 1f) to (if (invertTilt != frontCamera) -1f else 1f)
+
     /** Angle move: yaw, roll, pitch in degrees; mode 0x04 relative, 0x05 absolute; duration in 0.1 s. */
     fun angle(yawDeg: Float, rollDeg: Float, pitchDeg: Float, relative: Boolean, durationS: Float): ByteArray {
         val b = ByteArray(8)

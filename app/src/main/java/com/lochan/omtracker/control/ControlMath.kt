@@ -120,3 +120,50 @@ class RunawayGuard(private val jumpDeg: Float = 6f) {
             abs(turned) >= minTurnDeg && drift * sign(turned) >= 0.8f * abs(turned)
     }
 }
+
+/**
+ * Second opinion before stopping: a subject that outruns the gimbal looks just like a reversed axis to
+ * RunawayGuard. So the gimbal holds still for a moment while we watch. If the drift came from our own turning,
+ * it stops when we stop (really reversed). If the subject keeps moving, it was just fast and tracking carries on.
+ */
+class RunawayCheck(
+    private val settleNs: Long = 350_000_000L, // the gimbal coasting to a stop + camera delay
+    private val watchNs: Long = 500_000_000L,
+    private val movedDeg: Float = 4f,
+    private val jumpDeg: Float = 6f, // single-frame box jumps don't count as movement
+) {
+    enum class Verdict { WATCHING, OURS, SUBJECT_MOVED }
+
+    var active = false
+        private set
+    /** How far the subject moved while we watched (degrees). */
+    var moved = 0f
+        private set
+    private var startNs = 0L
+    private var last = Float.NaN
+
+    fun start(nowNs: Long) {
+        active = true
+        startNs = nowNs
+        last = Float.NaN
+        moved = 0f
+    }
+
+    fun cancel() { active = false }
+
+    /** The subject's angle on the suspect axis for a new frame. WATCHING until there's an answer. */
+    fun onFrame(tNs: Long, deg: Float): Verdict {
+        if (!active) return Verdict.WATCHING
+        val age = tNs - startNs
+        if (age < settleNs) return Verdict.WATCHING
+        if (!last.isNaN()) (deg - last).let { if (abs(it) <= jumpDeg) moved += it }
+        last = deg
+        val v = when {
+            abs(moved) >= movedDeg -> Verdict.SUBJECT_MOVED
+            age >= settleNs + watchNs -> Verdict.OURS
+            else -> return Verdict.WATCHING
+        }
+        active = false
+        return v
+    }
+}

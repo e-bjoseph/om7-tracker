@@ -86,7 +86,7 @@ fun SettingsPanel(vm: MainViewModel, s: AppSettings, onClose: () -> Unit) {
             item { SliderRow("Top speed", s.maxSpeedDps, 20f..120f, "%.0f°/s") { v -> set { it.copy(maxSpeedDps = v) } } }
             item { SliderRow("Joystick speed", s.joystickSpeedDps, 5f..120f, "%.0f°/s") { v -> set { it.copy(joystickSpeedDps = v) } } }
             item { Toggle("Invert pan", "Set automatically by the direction check in Gimbal Lab", s.invertPan) { v -> set { it.copy(invertPan = v) } } }
-            item { Toggle("Invert tilt", null, s.invertTilt) { v -> set { it.copy(invertTilt = v) } } }
+            item { Toggle("Invert tilt", "For the back camera. The selfie camera flips tilt by itself", s.invertTilt) { v -> set { it.copy(invertTilt = v) } } }
 
             item { Section("Timelapse, Motionlapse, Pano") }
             item { Choice("Timelapse interval", listOf(0.5f, 1f, 2f, 3f, 5f, 10f), s.lapseIntervalS, { "${it}s" }) { v -> set { it.copy(lapseIntervalS = v) } } }

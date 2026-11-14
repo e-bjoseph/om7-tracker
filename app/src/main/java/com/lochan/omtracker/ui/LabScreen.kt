@@ -287,7 +287,15 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
 
             item {
                 Card("9 · Log") {
-                    Button(onClick = { vm.exportLog(context) }) { Text("Export & share log") }
+                    Text(
+                        "To add the log to a chat you already have open, Save (or Copy) it and attach it there. Sharing to Claude opens a new chat.",
+                        color = Color(0xFFB0B6C0), fontSize = 12.sp,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { vm.saveLog(context) }) { Text("Save to Downloads") }
+                        OutlinedButton(onClick = { vm.copyLog(context) }) { Text("Copy") }
+                    }
+                    OutlinedButton(onClick = { vm.exportLog(context) }) { Text("Share…") }
                     Spacer(Modifier.height(6.dp))
                     logLines.takeLast(40).forEach { Text(it, color = Color(0xFFB0B6C0), fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
                 }

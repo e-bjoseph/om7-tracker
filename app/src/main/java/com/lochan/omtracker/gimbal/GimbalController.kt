@@ -159,10 +159,19 @@ class GimbalController(
         }
     }
 
+    /** True while the selfie camera is in use. Every source speaks in camera-view terms; see GimbalCmd.viewSigns. */
+    @Volatile var frontCamera = false
+        set(v) {
+            if (v != field) AppLog.i("Gimbal", if (v) "Selfie camera: tilt flipped (it faces the other way)" else "Back camera: normal tilt")
+            field = v
+        }
+
+    /** (pan, tilt) multipliers from camera-view speeds to gimbal speeds right now. */
+    fun viewSigns(cfg: AppSettings = settings.value) = GimbalCmd.viewSigns(cfg.invertPan, cfg.invertTilt, frontCamera)
+
     private fun sendSpeed(yaw: Float, pitch: Float, cfg: AppSettings) {
-        val y = if (cfg.invertPan) -yaw else yaw
-        val p = if (cfg.invertTilt) -pitch else pitch
-        send(GimbalCmd.SET, GimbalCmd.SPEED, GimbalCmd.speed(y, 0f, p, 0.2f), checked = false)
+        val (ps, ts) = viewSigns(cfg)
+        send(GimbalCmd.SET, GimbalCmd.SPEED, GimbalCmd.speed(yaw * ps, 0f, pitch * ts, 0.2f), checked = false)
     }
 
     /** Sends a command. Returns null on success, or a reason it wasn't sent. */
