@@ -39,6 +39,14 @@ class SubjectTracker(private val context: Context, private val settings: Setting
 
     @Volatile var enabled = false
         private set
+
+    /** Set by the app. The selfie camera starts face-first; a camera switch means the old box is meaningless. */
+    @Volatile var selfieCamera = false
+        set(v) {
+            if (v != field) cameraChanged = true
+            field = v
+        }
+    @Volatile private var cameraChanged = false
     @Volatile private var tapRequest: FloatArray? = null
     @Volatile private var palmRequest: FloatArray? = null
     @Volatile private var enableRequest = false
@@ -159,6 +167,16 @@ class SubjectTracker(private val context: Context, private val settings: Setting
                 note = if (cfg.subject == SubjectType.OBJECT) "Long-press the subject to track it" else "Looking for a ${cfg.subject.label.lowercase()}…"
             }
         }
+        if (cameraChanged) {
+            cameraChanged = false
+            if (status == TrackStatus.TRACKING || status == TrackStatus.LOST) {
+                nano?.stop()
+                status = TrackStatus.SEARCHING
+                box = null
+                label = ""
+                note = "Looking for a ${cfg.subject.label.lowercase()}…"
+            }
+        }
         tapRequest?.let { p ->
             tapRequest = null
             selectAt(bmp, runDetector(image, SubjectType.OBJECT, ""), p[0], p[1], tNs, allowAnyBox = true)
@@ -171,9 +189,9 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         if (cfg.gestures && frameIndex % 6L == 0L) handleGestures(image, tNs)
 
         when (status) {
-            TrackStatus.TRACKING -> trackStep(bmp, tNs, detect, cfg)
+            TrackStatus.TRACKING -> trackStep(bmp, image, tNs, detect, cfg)
             TrackStatus.LOST -> lostStep(bmp, tNs, detect(), cfg)
-            TrackStatus.SEARCHING -> searchStep(bmp, tNs, detect(), cfg)
+            TrackStatus.SEARCHING -> searchStep(bmp, image, tNs, detect(), cfg)
             TrackStatus.IDLE -> if (cfg.showDetections && frameIndex % 8L == 0L) detect()
         }
 
@@ -220,14 +238,15 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         statsFrames = 0
     }
 
-    private fun trackStep(bmp: Bitmap, tNs: Long, detect: () -> List<Det>, cfg: AppSettings) {
+    private fun trackStep(bmp: Bitmap, image: MPImage, tNs: Long, detect: () -> List<Det>, cfg: AppSettings) {
         val nt = nano?.takeIf { it.isActive }
         var b: NRect? = null
         var c = 0f
         if (nt != null) {
             nt.update(bmp)?.let { (nb, score) -> b = nb; c = score }
         }
-        val detectEvery = if (nt != null) 4L else 1L
+        // The face detector is cheap, so a followed face gets re-checked twice as often.
+        val detectEvery = if (nt == null) 1L else if (label == "face") 2L else 4L
         if (frameIndex % detectEvery == 0L || c < 0.4f || b == null) {
             val match = associate(detect(), b ?: box, relaxed = false)
             if (match != null) {
@@ -242,6 +261,7 @@ class SubjectTracker(private val context: Context, private val settings: Setting
                 lastSeenNs = tNs
                 lastMatchNs = tNs
             }
+            if (cfg.subject == SubjectType.PERSON && closeUpSwitch(bmp, image, tNs, match, b ?: box)) return
         }
         // Only for things the current detector can actually re-find (a tapped cup in Person mode can't be).
         val redetectable = when {
@@ -272,6 +292,39 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         }
     }
 
+    /**
+     * Person mode: hands over between body and face. A person in close-up gets their face followed (their body
+     * box fills the frame and stops moving when they move). A followed face that turned away, or on the back
+     * camera got small because they walked off, hands back to the body. Returns true if it switched.
+     */
+    private fun closeUpSwitch(bmp: Bitmap, image: MPImage, tNs: Long, match: Det?, cur: NRect?): Boolean {
+        val ref = cur ?: return false
+        if (label == "person") {
+            if (!CloseUp.isCloseUp(ref, selfieCamera)) return false
+            val face = CloseUp.faceOf(ref, runDetector(image, SubjectType.FACE, "face")) ?: return false
+            handOver(bmp, face, tNs, "Close-up: following the face")
+            return true
+        }
+        if (label != "face") return false
+        val tooFar = match != null && !selfieCamera && match.box.h < CloseUp.FAR_FACE
+        val outOfSight = match == null && tNs - lastMatchNs > 800_000_000L
+        if (!tooFar && !outOfSight) return false
+        val body = CloseUp.bodyOf(match?.box ?: ref, runDetector(image, SubjectType.PERSON, "person")) ?: return false
+        handOver(bmp, body, tNs, if (tooFar) "Further away: following the body" else "Face out of sight: following the body")
+        return true
+    }
+
+    private fun handOver(bmp: Bitmap, d: Det, tNs: Long, why: String) {
+        AppLog.i(TAG, "$why at (%.2f, %.2f) %.2fx%.2f".format(d.box.cx, d.box.cy, d.box.w, d.box.h))
+        box = d.box
+        label = d.label
+        conf = d.score
+        lastSeenNs = tNs
+        lastMatchNs = tNs
+        note = null
+        nano?.init(bmp, d.box)
+    }
+
     private fun lostStep(bmp: Bitmap, tNs: Long, dets: List<Det>, cfg: AppSettings) {
         val match = associate(dets, box, relaxed = true)
         if (match != null) {
@@ -284,18 +337,29 @@ class SubjectTracker(private val context: Context, private val settings: Setting
             } else {
                 status = TrackStatus.SEARCHING
                 box = null
+                label = ""
                 note = "Looking for a ${cfg.subject.label.lowercase()}…"
             }
         }
     }
 
-    private fun searchStep(bmp: Bitmap, tNs: Long, dets: List<Det>, cfg: AppSettings) {
+    private fun searchStep(bmp: Bitmap, image: MPImage, tNs: Long, dets: List<Det>, cfg: AppSettings) {
         if (cfg.subject == SubjectType.OBJECT) return
         val best = dets.maxByOrNull { d ->
             val centre = 1f - hypot(d.box.cx - 0.5f, d.box.cy - 0.5f)
             d.score + d.box.w * d.box.h * 2f + centre * 0.5f
-        } ?: return
-        startTracking(bmp, best.box, best.label, best.score, tNs)
+        }
+        // Person mode: start on the face in a close-up (always on the selfie camera, where the body may not even fit).
+        if (cfg.subject == SubjectType.PERSON && (best == null || CloseUp.isCloseUp(best.box, selfieCamera))) {
+            val faces = runDetector(image, SubjectType.FACE, "face")
+            val face = if (best != null) CloseUp.faceOf(best.box, faces)
+            else faces.filter { it.box.h >= CloseUp.MIN_FACE }.maxByOrNull { it.box.w * it.box.h }
+            if (face != null) {
+                startTracking(bmp, face.box, face.label, face.score, tNs)
+                return
+            }
+        }
+        if (best != null) startTracking(bmp, best.box, best.label, best.score, tNs)
     }
 
     private fun selectAt(bmp: Bitmap, dets: List<Det>, x: Float, y: Float, tNs: Long, allowAnyBox: Boolean) {
@@ -387,8 +451,9 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         var ax = 0.5f
         var ay = 0.5f
         if (b != null) {
+            val rawX = if (label == "person") CloseUp.personAimX(b) else b.cx
             val rawY = if (label == "person") b.t + 0.22f * b.h else b.cy
-            ax = fx.filter(b.cx, tNs)
+            ax = fx.filter(rawX, tNs)
             ay = fy.filter(rawY, tNs)
         }
         val showDets = cfg.showDetections && tNs - lastDetsNs < 1_000_000_000L

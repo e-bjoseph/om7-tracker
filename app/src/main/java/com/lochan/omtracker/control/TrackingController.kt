@@ -109,6 +109,12 @@ class TrackingController(
      */
     private fun guard(t: TargetState, thX: Float, thY: Float): Boolean {
         val f = t.frameNanos
+        // A box cut off by the frame grows or shrinks as we turn (more of the body comes into view), which looks
+        // exactly like drift. Don't judge an axis while the box touches that axis's frame edges.
+        t.box?.let { bx ->
+            if (bx.l < 0.01f || bx.r > 0.99f) yawGuard.reset()
+            if (bx.t < 0.01f || bx.b > 0.99f) pitchGuard.reset()
+        }
         yawGuard.add(f, atanDeg((2f * t.aimX - 1f) * thX))
         pitchGuard.add(f, -atanDeg((2f * t.aimY - 1f) * thY))
         val lag = 150_000_000L // the gimbal starts moving a little after we command it

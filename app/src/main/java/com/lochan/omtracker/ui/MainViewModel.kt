@@ -128,6 +128,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun bindCamera(owner: LifecycleOwner, pv: PreviewView) {
         previewRef = WeakReference(pv)
         gimbal.frontCamera = _ui.value.lensFacing == CameraSelector.LENS_FACING_FRONT
+        tracker.selfieCamera = gimbal.frontCamera
         engine.bind(owner, pv, _ui.value.mode, _ui.value.lensFacing)
     }
 

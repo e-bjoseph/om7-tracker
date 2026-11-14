@@ -29,6 +29,40 @@ data class NRect(val l: Float, val t: Float, val r: Float, val b: Float) {
 
 data class Det(val box: NRect, val label: String, val score: Float)
 
+/**
+ * Close-ups: when someone is near the camera their "person" box takes in shoulders and the arm holding the
+ * gimbal, fills the frame and stops moving when they move. Their face is then a much better thing to follow.
+ */
+object CloseUp {
+    /** Faces smaller than this (fraction of frame height) are too far away to follow well. */
+    const val MIN_FACE = 0.06f
+    /** Back camera only: a followed face smaller than this means they walked away; follow the body again. */
+    const val FAR_FACE = 0.045f
+
+    /** On the selfie camera, or when the person box fills most of the frame, look for their face. */
+    fun isCloseUp(person: NRect, selfie: Boolean) = selfie || person.h > 0.7f || person.w > 0.7f
+
+    /** The face that belongs to [person]: big enough, centred in the box's upper part; the biggest one. */
+    fun faceOf(person: NRect, faces: List<Det>): Det? = faces
+        .filter { f ->
+            f.box.h >= MIN_FACE && f.box.cx in (person.l - 0.05f)..(person.r + 0.05f) &&
+                f.box.cy in (person.t - 0.05f)..(person.t + 0.6f * person.h)
+        }
+        .maxByOrNull { it.box.w * it.box.h }
+
+    /** The body a [face] belongs to (for when the face turns away): the smallest box with it in its upper part. */
+    fun bodyOf(face: NRect, people: List<Det>): Det? = people
+        .filter { p -> face.cx in p.box.l..p.box.r && face.cy in (p.box.t - 0.05f)..(p.box.t + 0.6f * p.box.h) }
+        .minByOrNull { it.box.w * it.box.h }
+
+    /** Where to aim across a person box: if one side is cut off by the frame, most of the person is beyond it. */
+    fun personAimX(b: NRect): Float = when {
+        b.l <= 0.01f && b.r < 0.97f -> b.cx - 0.15f * b.w
+        b.r >= 0.99f && b.l > 0.03f -> b.cx + 0.15f * b.w
+        else -> b.cx
+    }
+}
+
 enum class TrackStatus { IDLE, SEARCHING, TRACKING, LOST }
 
 data class TargetState(
