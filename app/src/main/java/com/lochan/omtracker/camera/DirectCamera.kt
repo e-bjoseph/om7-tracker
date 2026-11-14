@@ -50,6 +50,7 @@ class DirectCamera(
     private var jpeg: ImageReader? = null
     @Volatile var zoom = 1f; private set
     @Volatile private var closed = false
+    private var retried = false
     var fps = 30
     var options: (CaptureRequest.Builder) -> Unit = {}
 
@@ -75,7 +76,14 @@ class DirectCamera(
         best(sizes(MediaRecorder::class.java), 16f / 9f, if (uhd) 3840 else 1920, if (uhd) 2160 else 1080) ?: Size(1920, 1080)
 
     @SuppressLint("MissingPermission")
-    fun open() {
+    fun open() = handler.post {
+        // A lens closed a moment ago (fast lens switching) must be fully shut before the next one opens.
+        lastClose?.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
+        if (!closed) openNow()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openNow() {
         val size = streamSize
         processor.openDirectInput(size) { surf ->
             input = surf
@@ -114,7 +122,12 @@ class DirectCamera(
                 repeat()
                 then()
             }
-            override fun onConfigureFailed(s: CameraCaptureSession) { onError("Lens $id: session failed") }
+            override fun onConfigureFailed(s: CameraCaptureSession) {
+                if (retried) { onError("Lens $id: session failed"); return }
+                retried = true
+                AppLog.w(TAG, "Lens $id: session failed, trying again")
+                handler.postDelayed({ startSession(rec, then) }, 500)
+            }
         })
         try { d.createCaptureSession(cfg) } catch (t: Throwable) { onError("Lens $id: ${t.message}") }
     }
@@ -247,12 +260,15 @@ class DirectCamera(
 
     fun close() {
         closed = true
+        val latch = java.util.concurrent.CountDownLatch(1)
+        lastClose = latch
         handler.post {
             if (recorder != null) { try { recorder?.stop() } catch (_: Throwable) {}; cleanupRecorder(true) }
             try { session?.close() } catch (_: Throwable) {}
             session = null
             try { device?.close() } catch (_: Throwable) {}
             device = null
+            latch.countDown()
             jpeg?.close()
             jpeg = null
             processor.closeDirectInput()
@@ -261,5 +277,8 @@ class DirectCamera(
         }
     }
 
-    companion object { private const val TAG = "Camera" }
+    companion object {
+        private const val TAG = "Camera"
+        @Volatile private var lastClose: java.util.concurrent.CountDownLatch? = null
+    }
 }
