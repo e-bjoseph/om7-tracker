@@ -154,7 +154,7 @@ fun CameraScreen(vm: MainViewModel, hasCamera: Boolean, onRequestPermissions: ()
             )
         }
         if (ui.showPro) ProPanel(vm, cam, Modifier.align(if (landscape) Alignment.BottomCenter else Alignment.Center).padding(horizontal = 12.dp, vertical = 8.dp))
-        if (settings.showTrackerView) TrackerView(vm, Modifier.align(Alignment.BottomEnd).padding(end = if (landscape) 120.dp else 8.dp, bottom = if (landscape) 8.dp else 220.dp))
+        if (settings.showTrackerView) TrackerView(vm, Modifier.align(Alignment.BottomEnd).padding(end = if (landscape) 120.dp else 8.dp, bottom = if (landscape) 8.dp else 380.dp))
         if (settings.histogram) Histogram(vm, Modifier.align(Alignment.TopEnd).padding(top = 52.dp, end = if (landscape) 120.dp else 12.dp))
 
         if (ui.countdown > 0) {
