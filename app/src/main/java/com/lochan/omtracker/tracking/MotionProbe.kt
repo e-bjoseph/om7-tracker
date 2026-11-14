@@ -22,11 +22,12 @@ class MotionProbe {
         private set
     private var resetPending = false
     private var cvReady: Boolean? = null
-    private val rgba = Mat()
-    private val gray = Mat()
-    private val small = Mat()
-    private val window = Mat()
-    private var prev = Mat()
+    // Created on first use, after OpenCV's native library is loaded. Making a Mat any earlier crashes the app.
+    private val rgba by lazy { Mat() }
+    private val gray by lazy { Mat() }
+    private val small by lazy { Mat() }
+    private val window by lazy { Mat() }
+    private var prev: Mat? = null
     private var sx = 0.0
     private var sy = 0.0
     private var frames = 0
@@ -53,8 +54,8 @@ class MotionProbe {
             sy = 0.0
             frames = 0
             usable = 0
-            prev.release()
-            prev = Mat()
+            prev?.release()
+            prev = null
         }
         val scale = 160.0 / maxOf(bmp.width, bmp.height)
         val w = (bmp.width * scale).toInt().coerceAtLeast(16)
@@ -65,10 +66,11 @@ class MotionProbe {
         val cur = Mat()
         small.convertTo(cur, CvType.CV_32F)
         frames++
-        if (!prev.empty() && prev.size() == cur.size()) {
+        val last = prev
+        if (last != null && last.size() == cur.size()) {
             if (window.empty() || window.size() != cur.size()) Imgproc.createHanningWindow(window, cur.size(), CvType.CV_32F)
             val response = DoubleArray(1)
-            val p = Imgproc.phaseCorrelate(prev, cur, window, response)
+            val p = Imgproc.phaseCorrelate(last, cur, window, response)
             // Ignore frames with no clear match (blank wall, blur) or impossible jumps.
             if (response[0] > 0.05 && abs(p.x) < w * 0.25 && abs(p.y) < h * 0.25) {
                 sx += p.x / w
@@ -76,7 +78,7 @@ class MotionProbe {
                 usable++
             }
         }
-        prev.release()
+        last?.release()
         prev = cur
     }
 }
