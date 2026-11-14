@@ -24,7 +24,9 @@ class TrackingController(
     private val gimbal: GimbalController,
     private val settings: SettingsStore,
     private val tanHalfLong: () -> Float,
+    private val stick: () -> Pair<Float, Float> = { 0f to 0f },
 ) : GimbalController.SpeedSource {
+    val nudge = FramingNudge()
     override val name = "tracking"
     override val priority = 10
 
@@ -67,6 +69,7 @@ class TrackingController(
             pause.cancel()
             offCentreTurn = 0f
             lastGuardNs = 0L
+            nudge.reset()
             return easeToStop(dt, prof)
         }
 
@@ -74,8 +77,10 @@ class TrackingController(
         if (pause.active) return holdForCheck(t, thX, thY)
         val face = t.label == "face"
         val selfie = tracker.selfieCamera && face
-        val fy = if (face) cfg.faceFramingY else cfg.framingY
-        val angX = atanDeg((2f * t.aimX - 1f) * thX) - atanDeg((2f * cfg.framingX - 1f) * thX)
+        if (cfg.stickFraming) stick().let { nudge.update(it.first, it.second, dt) } else nudge.reset()
+        val fy = (if (face) cfg.faceFramingY else cfg.framingY) + nudge.offY
+        val fx = cfg.framingX + nudge.offX
+        val angX = atanDeg((2f * t.aimX - 1f) * thX) - atanDeg((2f * fx - 1f) * thX)
         val angY = atanDeg((2f * t.aimY - 1f) * thY) - atanDeg((2f * fy - 1f) * thY)
         // What the camera has actually turned since the frame (commands take ~0.1 s to show), and where the
         // subject will be a moment from now.

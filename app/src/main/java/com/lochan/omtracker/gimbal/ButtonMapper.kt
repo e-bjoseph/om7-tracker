@@ -40,6 +40,11 @@ class ButtonMapper(context: Context) {
     /** The signatures in use: the OM 7's own layout, or the learned ones. */
     fun active(): Map<GimbalButton, ButtonSig> = if (_om7.value) Om7Handle.buttons else _sigs.value
 
+    /** Handle joystick, -1..1 (right / up positive); zero when no fresh handle report. */
+    @Volatile var stickX = 0f; private set
+    @Volatile var stickY = 0f; private set
+    fun stick(): Pair<Float, Float> = if (handleFresh()) stickX to stickY else 0f to 0f
+
     fun onFrame(f: DumlFrame) {
         if (f.cmdSet == 0x04 && f.cmdId == 0x1C && f.payload.isNotEmpty()) {
             val isOm7 = (f.payload[0].toInt() and 0xFF) == Om7Handle.TYPE
@@ -53,6 +58,7 @@ class ButtonMapper(context: Context) {
         val presses = synchronized(matcher) {
             if (_om7.value && Om7Handle.isHandle(f)) {
                 handleAtMs = SystemClock.uptimeMillis()
+                Om7Handle.stick(f.payload).let { stickX = it.first; stickY = it.second }
                 // Each code lasts one report (sometimes two): act on its first one.
                 val ev = Om7Handle.zoomEvent(f.payload)
                 if (ev != null && ev != lastZoomEvent) {

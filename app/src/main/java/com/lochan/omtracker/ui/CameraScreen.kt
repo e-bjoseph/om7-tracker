@@ -99,7 +99,7 @@ fun CameraScreen(vm: MainViewModel, hasCamera: Boolean, onRequestPermissions: ()
     }
 
     if (hasCamera) {
-        LaunchedEffect(ui.mode, ui.lensFacing, settings.video, settings.highBitrate) { vm.bindCamera(owner, previewView) }
+        LaunchedEffect(ui.mode, ui.lensFacing, ui.lensKey, settings.video, settings.highBitrate) { vm.bindCamera(owner, previewView) }
     }
     LaunchedEffect(ui.message) {
         if (ui.message != null) {
@@ -218,7 +218,7 @@ private fun PreviewOverlay(vm: MainViewModel, ui: MainViewModel.UiState, target:
                 drawCircle(color, 5.dp.toPx(), mapper.toView(target.aimX, target.aimY))
             }
             if (ui.tracking || adjust) {
-                val f = mapper.toView(settings.framingX, if (target.label == "face") settings.faceFramingY else settings.framingY)
+                val f = mapper.toView(settings.framingX + vm.trackingCtl.nudge.offX, (if (target.label == "face") settings.faceFramingY else settings.framingY) + vm.trackingCtl.nudge.offY)
                 val s = if (adjust) 22.dp.toPx() else 10.dp.toPx()
                 val c = Accent.copy(alpha = if (adjust) 1f else 0.7f)
                 drawLine(c, Offset(f.x - s, f.y), Offset(f.x + s, f.y), 2.dp.toPx())
@@ -349,6 +349,7 @@ private fun LeftControls(vm: MainViewModel, ui: MainViewModel.UiState, cam: Came
         RoundButton("Track", ui.tracking) { vm.toggleTracking() }
         RoundButton("Centre") { vm.recenter() }
         RoundButton("Stick", ui.showJoystick) { vm.toggleJoystick() }
+        RoundButton("Lens") { vm.cycleLens() }
         RoundButton("Pro", ui.showPro) { vm.togglePro() }
         RoundButton("Frame", ui.adjustFraming) { vm.toggleAdjustFraming() }
     }
@@ -378,6 +379,7 @@ private fun PortraitControls(vm: MainViewModel, ui: MainViewModel.UiState, cam: 
             RoundButton("Track", ui.tracking) { vm.toggleTracking() }
             RoundButton("Centre") { vm.recenter() }
             RoundButton("Stick", ui.showJoystick) { vm.toggleJoystick() }
+            RoundButton("Lens") { vm.cycleLens() }
             RoundButton("Pro", ui.showPro) { vm.togglePro() }
             RoundButton("Frame", ui.adjustFraming) { vm.toggleAdjustFraming() }
         }

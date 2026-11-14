@@ -80,7 +80,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val tracker = SubjectTracker(app, settings)
     private val joystick = JoystickSource(settings)
     private val script = ScriptSource()
-    val trackingCtl = TrackingController(tracker, gimbal, settings) { engine.tanHalfLong() }
+    val trackingCtl = TrackingController(tracker, gimbal, settings, { engine.tanHalfLong() }, { buttons.stick() })
     private val dolly = DollyZoom(engine)
     val thermal = ThermalWatch(app)
 
@@ -98,6 +98,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     data class UiState(
         val mode: CaptureMode = CaptureMode.VIDEO,
         val lensFacing: Int = CameraSelector.LENS_FACING_BACK,
+        val lensKey: String? = null,
         val showSettings: Boolean = false,
         val showPro: Boolean = false,
         val showJoystick: Boolean = false,
@@ -207,7 +208,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         engine.meterSubject(null)
         gimbal.frontCamera = _ui.value.lensFacing == CameraSelector.LENS_FACING_FRONT
         tracker.selfieCamera = gimbal.frontCamera
-        engine.bind(owner, pv, _ui.value.mode, _ui.value.lensFacing)
+        engine.bind(owner, pv, _ui.value.mode, _ui.value.lensFacing, _ui.value.lensKey)
     }
 
     fun onDisplayRotation(rotation: Int) = engine.setDisplayRotation(rotation)
@@ -221,8 +222,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun switchCamera() {
         if (engine.state.value.recording) { toast("Stop recording first"); return }
         _ui.update {
-            it.copy(lensFacing = if (it.lensFacing == CameraSelector.LENS_FACING_BACK) CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK)
+            it.copy(lensKey = null, lensFacing = if (it.lensFacing == CameraSelector.LENS_FACING_BACK) CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK)
         }
+    }
+
+    /** Next lens on the camera in use (several lenses only if the phone offers them to apps). */
+    fun cycleLens() {
+        if (engine.state.value.recording) { toast("Stop recording first"); return }
+        val same = engine.lenses().filter { it.facing == _ui.value.lensFacing }
+        if (same.size < 2) { toast("This phone gives apps only one lens per side"); return }
+        val i = same.indexOfFirst { it.key == _ui.value.lensKey }.let { if (it < 0) 0 else it }
+        val next = same[(i + 1) % same.size]
+        toast(next.label)
+        _ui.update { it.copy(lensKey = next.key) }
     }
 
     fun onShutter() {

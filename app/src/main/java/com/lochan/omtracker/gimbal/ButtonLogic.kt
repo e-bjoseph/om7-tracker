@@ -293,6 +293,16 @@ object Om7Handle {
 
     fun isHandle(f: DumlFrame) = f.cmdSet == 0x04 && f.cmdId == 0x57 && f.payload.size >= 7
 
+    const val STICK_MAX = 660f
+
+    /** Joystick position from a handle report: x right and y up, each -1..1. */
+    fun stick(p: ByteArray): Pair<Float, Float> {
+        if (p.size < 4) return 0f to 0f
+        val x = ((p[0].toInt() and 0xFF) or (p[1].toInt() shl 8)).toShort().toInt()
+        val y = ((p[2].toInt() and 0xFF) or (p[3].toInt() shl 8)).toShort().toInt()
+        return (x / STICK_MAX).coerceIn(-1f, 1f) to (y / STICK_MAX).coerceIn(-1f, 1f)
+    }
+
     /** The zoom slider code in this report, or null if there's none. */
     fun zoomEvent(p: ByteArray): ZoomEvent? {
         if (p.size < 6) return null

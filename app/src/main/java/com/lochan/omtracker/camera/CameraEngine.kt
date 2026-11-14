@@ -135,12 +135,12 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
 
     // ---------------------------------------------------------------- binding
 
-    fun bind(owner: LifecycleOwner, previewView: PreviewView, mode: CaptureMode, lensFacing: Int) {
+    fun bind(owner: LifecycleOwner, previewView: PreviewView, mode: CaptureMode, lensFacing: Int, lensKey: String? = null) {
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
             try {
                 provider = future.get()
-                doBind(owner, previewView, mode, lensFacing)
+                doBind(owner, previewView, mode, lensFacing, lensKey)
             } catch (t: Throwable) {
                 AppLog.e(TAG, "Camera bind failed", t)
                 state.update { it.copy(bound = false, error = "Camera error: ${t.message}") }
@@ -148,7 +148,7 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         }, mainExecutor)
     }
 
-    private fun doBind(owner: LifecycleOwner, previewView: PreviewView, mode: CaptureMode, lensFacing: Int) {
+    private fun doBind(owner: LifecycleOwner, previewView: PreviewView, mode: CaptureMode, lensFacing: Int, lensKey: String?) {
         val p = provider ?: return
         if (recording != null || lapseEncoder != null) stopRecording()
         this.mode = mode
@@ -161,7 +161,11 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
 
         val cfg = settings.value
         val rot = displayRotation
-        val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+        var selector = selectorFor(lensFacing, lensKey)
+        if (!p.hasCamera(selector)) {
+            AppLog.w(TAG, "Lens $lensKey not available, using the default one")
+            selector = selectorFor(lensFacing, null)
+        }
         if (!p.hasCamera(selector)) {
             state.update { it.copy(bound = false, error = "No camera for this lens") }
             return
@@ -547,9 +551,71 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
                 appendLine("Timestamp source: $tsSource (0 = unknown, 1 = realtime)")
                 appendLine("Zoom: $zoomRatio (range ${state.value.minZoom}–${state.value.maxZoom})")
                 appendLine("All cameras: ${cameraList()}")
+                appendLine("Lens choices: ${lenses().joinToString { it.key + " " + it.label }}")
+                appendLine("Camera id probe: ${try { probeIds() } catch (t: Throwable) { "failed" }}")
             }
         } catch (t: Throwable) {
             "Camera report failed: ${t.message}"
+        }
+    }
+
+    /** One selectable lens: a listed camera id, or a lens inside a combined (logical) camera. */
+    data class Lens(val key: String, val label: String, val facing: Int, val cameraId: String, val physicalId: String?)
+
+    /** Every lens the phone lets an app use, found from the camera list (id and the lenses inside combined cameras). */
+    fun lenses(): List<Lens> = try {
+        val cm = context.getSystemService(CameraManager::class.java)
+        val out = ArrayList<Lens>()
+        for (id in cm.cameraIdList) {
+            val ch = cm.getCameraCharacteristics(id)
+            val facing = when (ch.get(CameraCharacteristics.LENS_FACING)) {
+                CameraCharacteristics.LENS_FACING_BACK -> CameraSelector.LENS_FACING_BACK
+                CameraCharacteristics.LENS_FACING_FRONT -> CameraSelector.LENS_FACING_FRONT
+                else -> continue
+            }
+            val phys = if (Build.VERSION.SDK_INT >= 28) ch.physicalCameraIds.toList() else emptyList()
+            if (phys.size > 1) {
+                for (pid in phys) {
+                    val pc = cm.getCameraCharacteristics(pid)
+                    out += Lens("$id/$pid", lensName(facing, pc), facing, id, pid)
+                }
+            }
+            out += Lens(id, lensName(facing, ch) + if (phys.size > 1) " (auto)" else "", facing, id, null)
+        }
+        out
+    } catch (t: Throwable) {
+        AppLog.w(TAG, "Lens list failed: ${t.message}")
+        emptyList()
+    }
+
+    private fun lensName(facing: Int, ch: CameraCharacteristics): String {
+        val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        val size = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val eq = if (focal != null && size != null && size.width > 0f) " %.0fmm".format(focal * 36f / size.width) else ""
+        return (if (facing == CameraSelector.LENS_FACING_FRONT) "Front" else "Back") + eq
+    }
+
+    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+    private fun selectorFor(facing: Int, key: String?): CameraSelector {
+        val lens = key?.let { k -> lenses().firstOrNull { it.key == k } }
+        val b = CameraSelector.Builder().requireLensFacing(lens?.facing ?: facing)
+        if (lens != null) {
+            b.addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId == lens.cameraId } }
+            if (lens.physicalId != null && Build.VERSION.SDK_INT >= 28) b.setPhysicalCameraId(lens.physicalId)
+        }
+        return b.build()
+    }
+
+    /** Camera ids 0–9 probed one by one, to see whether the phone has lenses it doesn't list. */
+    private fun probeIds(): String {
+        val cm = context.getSystemService(CameraManager::class.java)
+        val listed = cm.cameraIdList.toSet()
+        return (0..9).map { it.toString() }.joinToString { id ->
+            try {
+                val ch = cm.getCameraCharacteristics(id)
+                val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.joinToString("/") { "%.2f".format(it) }
+                "$id ok $focal mm${if (id in listed) "" else " (not listed)"}"
+            } catch (t: Throwable) { "$id no" }
         }
     }
 
