@@ -271,7 +271,7 @@ class DirectCamera(
             latch.countDown()
             jpeg?.close()
             jpeg = null
-            processor.closeDirectInput()
+            processor.closeDirectInput(input)
             input = null
             thread.quitSafely()
         }

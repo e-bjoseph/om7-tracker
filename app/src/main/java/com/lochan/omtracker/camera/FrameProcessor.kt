@@ -110,18 +110,21 @@ class FrameProcessor : SurfaceProcessor {
         input = inp
         inputSize = size
         st.setOnFrameAvailableListener({ onFrame(inp) }, handler)
+        directInputs[surface] = inp
         AppLog.i("GL", "Lens stream into effect: ${size.width}x${size.height}")
         ready(surface)
     }
 
-    fun closeDirectInput() = handler.post {
-        val inp = input ?: return@post
+    /** Releases the lens stream that fed [surface]; leaves alone a newer stream that replaced it (the main camera). */
+    fun closeDirectInput(surface: Surface?) = handler.post {
+        val inp = directInputs.remove(surface) ?: return@post
+        if (input === inp) input = null
         inp.surfaceTexture.setOnFrameAvailableListener(null)
         inp.surfaceTexture.release()
         inp.surface.release()
         egl?.let { it.makeCurrent(pbuffer); GLES20.glDeleteTextures(1, intArrayOf(inp.texture), 0) }
-        input = null
     }
+    private val directInputs = HashMap<Surface?, Input>()
 
     private fun drawDirect(e: EglCore, inp: Input) {
         val win = directWin ?: return
