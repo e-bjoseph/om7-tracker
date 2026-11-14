@@ -464,6 +464,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     tracker.setEnabled(false)
                     _ui.update { it.copy(tracking = false) }
                     toast("Palm: tracking off")
+                } else if (link.isReady && !settings.value.directionChecked && !directionCheckFailedThisSession) {
+                    // Same as the Track button: learn the directions first, then lock on.
+                    autoDirectionCheck(thenTrack = true, lockAt = g.x to g.y)
                 } else {
                     tracker.lockOnPersonAt(g.x, g.y)
                     _ui.update { it.copy(tracking = true) }
@@ -669,7 +672,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * turns right the scene slides left, so this tells us the real directions without asking. It also shows
      * whether the gimbal moves at all, and roughly how far compared with what we asked for.
      */
-    fun autoDirectionCheck(thenTrack: Boolean = false) {
+    fun autoDirectionCheck(thenTrack: Boolean = false, lockAt: Pair<Float, Float>? = null) {
         if (!link.isReady) { toast("Connect the gimbal first"); return }
         if (directionCheckRunning) return
         directionCheckRunning = true
@@ -728,7 +731,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (!ok) directionCheckFailedThisSession = true
                 when {
                     thenTrack -> {
-                        tracker.setEnabled(true)
+                        if (lockAt != null) tracker.lockOnPersonAt(lockAt.first, lockAt.second) else tracker.setEnabled(true)
                         _ui.update { it.copy(tracking = true) }
                         toast(
                             if (ok) "$summary. Tracking on: looking for a ${settings.value.subject.label.lowercase()}"

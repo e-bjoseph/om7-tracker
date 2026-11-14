@@ -50,6 +50,17 @@ class FingerprintFollowTest {
     }
 
     @Test
+    fun halfOutOfFrameStillMatches() {
+        val red = argb(200, 30, 30)
+        val jeans = argb(40, 60, 150)
+        val full = print(person(red, jeans, 1))
+        val topOnly = Fingerprint(null, Appearance.join(Appearance.histogram(person(red, jeans, 2), 20, 0, 0, 20, 20, 1), null))
+        val otherTop = Fingerprint(null, Appearance.join(Appearance.histogram(person(argb(40, 170, 60), jeans, 3), 20, 0, 0, 20, 20, 1), null))
+        assertTrue("same shirt, legs cut off", Appearance.similarity(full, topOnly) > 0.8f)
+        assertTrue("other shirt, legs cut off", Appearance.similarity(full, otherTop) < 0.3f)
+    }
+
+    @Test
     fun embeddingAndColoursMix() {
         val h = FloatArray(Appearance.BINS) { if (it == 5) 1f else 0f }
         val a = Fingerprint(floatArrayOf(1f, 0f, 0f), h)

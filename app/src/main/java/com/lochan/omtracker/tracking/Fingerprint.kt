@@ -63,11 +63,13 @@ object Appearance {
         return 4 + hb * 3 + sb
     }
 
-    /** Two histograms side by side (top and bottom half), each weighted half. */
-    fun join(a: FloatArray?, b: FloatArray?): FloatArray? = when {
-        a != null && b != null -> FloatArray(a.size + b.size) { i -> if (i < a.size) a[i] * 0.5f else b[i - a.size] * 0.5f }
-        else -> a ?: b
-    }
+    /**
+     * Two histograms side by side (top and bottom half), each weighted half. A half that's out of the frame stays
+     * empty (zeros), so a print with only its top half still lines up with full ones.
+     */
+    fun join(a: FloatArray?, b: FloatArray?): FloatArray? =
+        if (a == null && b == null) null
+        else FloatArray(2 * BINS) { i -> 0.5f * ((if (i < BINS) a?.getOrNull(i) else b?.getOrNull(i - BINS)) ?: 0f) }
 
     fun cosine(a: FloatArray, b: FloatArray): Float {
         if (a.size != b.size || a.isEmpty()) return 0f
@@ -82,12 +84,28 @@ object Appearance {
         return if (na <= 0.0 || nb <= 0.0) 0f else (dot / sqrt(na * nb)).toFloat()
     }
 
-    /** Bhattacharyya coefficient of two histograms that each sum to 1: 1 = identical, 0 = nothing in common. */
-    fun overlap(a: FloatArray, b: FloatArray): Float {
-        if (a.size != b.size) return 0f
-        var s = 0.0
-        for (i in a.indices) s += sqrt((a[i] * b[i]).toDouble().coerceAtLeast(0.0))
-        return s.toFloat().coerceIn(0f, 1f)
+    /**
+     * Bhattacharyya coefficient (1 = identical, 0 = nothing in common), worked out block by block (BINS each) and
+     * averaged over the blocks both prints have. Null if they share none.
+     */
+    fun overlap(a: FloatArray, b: FloatArray): Float? {
+        if (a.size != b.size || a.size % BINS != 0) return null
+        var sum = 0f
+        var n = 0
+        for (o in a.indices step BINS) {
+            var ma = 0f
+            var mb = 0f
+            for (i in o until o + BINS) {
+                ma += a[i]
+                mb += b[i]
+            }
+            if (ma <= 1e-6f || mb <= 1e-6f) continue
+            var s = 0.0
+            for (i in o until o + BINS) s += sqrt((a[i] / ma * (b[i] / mb)).toDouble().coerceAtLeast(0.0))
+            sum += s.toFloat().coerceIn(0f, 1f)
+            n++
+        }
+        return if (n == 0) null else sum / n
     }
 
     /**
@@ -100,7 +118,7 @@ object Appearance {
         val ah = a.hist
         val bh = b.hist
         val e = if (ae != null && be != null && ae.size == be.size) ((cosine(ae, be) - 0.5f) / 0.45f).coerceIn(0f, 1f) else null
-        val h = if (ah != null && bh != null && ah.size == bh.size) overlap(ah, bh) else null
+        val h = if (ah != null && bh != null) overlap(ah, bh) else null
         return when {
             e != null && h != null -> 0.6f * e + 0.4f * h
             e != null -> e

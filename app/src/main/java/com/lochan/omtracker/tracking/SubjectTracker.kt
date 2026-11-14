@@ -112,6 +112,11 @@ class SubjectTracker(private val context: Context, private val settings: Setting
     private var contested = false
     /** Last time a detection was matched to the chosen track (checked or not). */
     private var lastMatchNs = 0L
+    /** Face close-ups: last time a person box was seen right under the followed head (the face itself may be turned). */
+    private var lastBodyNs = 0L
+    /** Since when detections have been missing the chosen track (for one diagnostic line per gap). */
+    private var missSinceNs = 0L
+    private var missLogged = false
     private var verifyPending = false
     private var mismatches = 0
     private var pendingNanoInit = false
@@ -258,6 +263,8 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         aimRel = null
         verifyPending = false
         contested = false
+        lastBodyNs = 0L
+        missSinceNs = 0L
         mismatches = 0
         mode = FollowMode.HOLD
         follow.reset()
@@ -331,8 +338,10 @@ class SubjectTracker(private val context: Context, private val settings: Setting
             else -> 1_500_000_000L
         }
         // NanoTrack sightings only count while the detector (or a fingerprint check) keeps confirming them:
-        // on its own it can slide onto the background.
-        val seen = if (!verifyPending && tNs - lastDetNs <= confirm) max(lastDetNs, lastNanoNs) else lastDetNs
+        // on its own it can slide onto the background. In a face close-up, a body right under the head also
+        // confirms them (the face detector misses heads turned to the side).
+        val confirmedNs = if (kind == Kind.FACE) max(lastDetNs, lastBodyNs) else lastDetNs
+        val seen = if (!verifyPending && tNs - confirmedNs <= confirm) max(lastDetNs, lastNanoNs) else lastDetNs
         val m = follow.mode(tNs, seen)
         if (m != mode) {
             when (m) {
@@ -389,8 +398,10 @@ class SubjectTracker(private val context: Context, private val settings: Setting
             matched = res.matched[id]
             if (matched != null) lastMatchNs = j.tNs
             val gapLimit = if (kind == Kind.FACE) 1_500_000_000L else 700_000_000L
+            // A head that NanoTrack kept following on its body while it was turned away needs no new check.
+            val confirmedNs = if (kind == Kind.FACE) max(lastDetNs, lastBodyNs) else lastDetNs
             matched?.let { m ->
-                if (verifyPending || lastDetNs == 0L || j.tNs - lastDetNs > gapLimit) {
+                if (verifyPending || lastDetNs == 0L || j.tNs - confirmedNs > gapLimit) {
                     // Back after a gap, an overlap or a failed check: make sure it's really them first.
                     if (!verifyPending) AppLog.d(TAG, "#$id seen again after %.1f s: checking it's them".format((j.tNs - lastDetNs).coerceAtLeast(0L) / 1e9f))
                     verifyPending = true
@@ -407,9 +418,39 @@ class SubjectTracker(private val context: Context, private val settings: Setting
                 }
             }
         }
+        // Only when no face was found at all (head turned away): a face seen elsewhere means NanoTrack is off it.
+        if (kind == Kind.FACE && matched == null && r.faces?.isEmpty() == true && r.objects != null) {
+            tm.get(id)?.let { t ->
+                val people = r.objects.filter { it.label == "person" && it.score >= 0.5f }
+                if (CloseUp.bodyOf(toImage(t.boxAt(j.tNs), j.head, j.thX, j.thY), people) != null) lastBodyNs = j.tNs
+            }
+        }
+        if (dets != null) noteMisses(id, dets, matched, j)
         if (kind == Kind.PERSON) linkAim(r, matched)
         onPrints(r)
         if (cfg.subject == SubjectType.PERSON) closeUp(r, matched)
+    }
+
+    /**
+     * One log line when the detector has missed the chosen subject for over a second while following: says whether
+     * nothing was found at all, or something was found nearby that didn't count as them (and how far off it was).
+     */
+    private fun noteMisses(id: Int, dets: List<Det>, matched: Obs?, j: Job) {
+        if (matched != null || mode != FollowMode.FOLLOW) {
+            missSinceNs = 0L
+            missLogged = false
+            return
+        }
+        if (missSinceNs == 0L) missSinceNs = j.tNs
+        if (missLogged || j.tNs - missSinceNs < 1_000_000_000L) return
+        missLogged = true
+        val tb = tm.get(id)?.boxAt(j.tNs) ?: return
+        val near = dets.map { obsOf(it, j).box }.minByOrNull { tb.distance(it) }
+        AppLog.d(
+            TAG,
+            "No $chosenLabel match for #$id for %.1f s: %d in view".format((j.tNs - missSinceNs) / 1e9f, dets.size) +
+                (near?.let { ", nearest %.2f boxes away, overlap %.2f, size ×%.2f".format(tb.distance(it), tb.iou(it), it.h / tb.h) } ?: ""),
+        )
     }
 
     private fun detsFor(k: Kind, r: Result): List<Det>? = when (k) {
@@ -457,7 +498,9 @@ class SubjectTracker(private val context: Context, private val settings: Setting
             when (c.purpose) {
                 Purpose.GALLERY -> if (c.id == chosen && (g.size < 2 || s >= keepMatch())) {
                     val before = g.size
-                    if (g.add(fp) && g.size > before) AppLog.d(TAG, "Gallery #${c.id}: ${g.size} views (this one matched %.2f)".format(s))
+                    if (g.add(fp) && g.size > before) {
+                        AppLog.d(TAG, if (before == 0) "Gallery #${c.id}: first view" else "Gallery #${c.id}: ${g.size} views (this one matched %.2f)".format(s))
+                    }
                 }
                 Purpose.CHECK -> if (c.id == chosen) check(s, r.job.tNs, g.size)
                 Purpose.CANDIDATE -> cands += FollowLogic.Candidate(c.id, s)
@@ -476,7 +519,7 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         // With nobody else around there's no one to confuse them with: a low score is the light or the angle.
         val alone = kind != Kind.OBJECT && othersInView() == 0
         val ok = gallerySize == 0 || s >= keepMatch() || alone
-        if (!ok || s < keepMatch()) AppLog.d(TAG, "Check #$chosen: match %.2f%s".format(s, if (alone && s < keepMatch()) ", low but nobody else around" else ""))
+        if (gallerySize > 0 && s < keepMatch()) AppLog.d(TAG, "Check #$chosen: match %.2f%s".format(s, if (ok) ", low but nobody else around" else ""))
         if (verifyPending) {
             verifyPending = false
             if (ok) {
@@ -549,8 +592,11 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         } else if (kind == Kind.FACE) {
             val people = r.objects?.filter { it.label == "person" && it.score >= 0.5f } ?: return
             val tooFar = !selfieCamera && matched != null && matched.img.h < CloseUp.FAR_FACE
-            // On the selfie camera the body is a poor thing to follow (it fills the frame): wait longer for the face.
-            val outOfSight = j.tNs - lastDetNs > (if (selfieCamera) 2_000_000_000L else 1_200_000_000L)
+            // On the selfie camera the body is a poor thing to follow (it fills the frame): keep the head while
+            // NanoTrack still follows it, and fall back to the body only once that's lost too (or after 5 s).
+            val gone = j.tNs - lastDetNs
+            val outOfSight = if (selfieCamera) gone > 2_000_000_000L && (mode != FollowMode.FOLLOW || gone > 5_000_000_000L)
+            else gone > 1_200_000_000L
             if (!tooFar && !outOfSight) return
             val faceImg = matched?.img ?: toImage(t.box(), j.head, j.thX, j.thY)
             val body = CloseUp.bodyOf(faceImg, people) ?: return
@@ -566,6 +612,8 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         chosenLabel = d.label
         kind = k
         lastDetNs = j.tNs
+        lastBodyNs = 0L
+        missSinceNs = 0L
         verifyPending = false
         mismatches = 0
         pendingNanoInit = true
@@ -713,7 +761,7 @@ class SubjectTracker(private val context: Context, private val settings: Setting
             // A pending check only makes sense on a real, fresh sighting (not on where a lost subject used to be).
             val freshSighting = tNs - lastMatchNs < 500_000_000L
             when {
-                (verifyPending && freshSighting) || (!verifyPending && mode != FollowMode.HOLD && tNs - lastCheckNs >= checkEvery) -> {
+                (verifyPending && freshSighting) || (!verifyPending && mode != FollowMode.HOLD && gallery().size > 0 && tNs - lastCheckNs >= checkEvery) -> {
                     out += Crop(id, img, Purpose.CHECK)
                     lastCheckNs = tNs
                 }
