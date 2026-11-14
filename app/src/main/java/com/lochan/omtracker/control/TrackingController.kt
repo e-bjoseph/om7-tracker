@@ -34,11 +34,14 @@ class TrackingController(
     @Volatile var debug: String = ""
         private set
 
-    /** Called (with the axis name) when tracking had to stop because an axis turned away from the subject. */
+    /** Called (with the reason) when tracking had to stop because the gimbal turned away from the subject. */
     @Volatile var onRunaway: ((String) -> Unit)? = null
 
     private val yawGuard = RunawayGuard()
     private val pitchGuard = RunawayGuard()
+    // Pan commanded since the subject was last near the centre (second safety net, see guard()).
+    private var offCentreTurn = 0f
+    private var lastGuardNs = 0L
 
     override fun speed(nowNs: Long): FloatArray? {
         val cfg = settings.value
@@ -50,6 +53,8 @@ class TrackingController(
         if (!tracker.enabled || t.status != TrackStatus.TRACKING || t.box == null || !fresh || t.frameW <= 0 || t.frameH <= 0) {
             yawGuard.reset()
             pitchGuard.reset()
+            offCentreTurn = 0f
+            lastGuardNs = 0L
             return easeToZero(sp.accel * dt)
         }
 
@@ -107,13 +112,24 @@ class TrackingController(
             val u = turned(rt, 1)
             if (pitchGuard.check(drift, u)) why = "Tilt: turned %.0f° but the subject drifted %.0f° the same way".format(u, drift)
         }
+        // Second net: lots of panning while the subject never gets near the centre means something is off
+        // (a reversed axis whose subject is stuck at the frame edge, or a latch onto something that can't be centred).
+        val ax = atanDeg((2f * t.aimX - 1f) * thX)
+        if (lastGuardNs != 0L) {
+            val step = gimbal.rotationSince(lastGuardNs)[0] - gimbal.rotationSince(f)[0]
+            offCentreTurn = if (abs(ax) < 15f) 0f else offCentreTurn + step
+        }
+        lastGuardNs = f
+        if (why == null && abs(offCentreTurn) > 150f) why = "Pan: turned %.0f° without the subject getting near the centre".format(offCentreTurn)
         val reason = why ?: return false
-        AppLog.w("Track", "Wrong-way turn detected, stopping. $reason")
+        AppLog.w("Track", "Stopping: $reason")
         yawGuard.reset()
         pitchGuard.reset()
+        offCentreTurn = 0f
+        lastGuardNs = 0L
         cmdYaw = 0f
         cmdPitch = 0f
-        onRunaway?.invoke(reason.substringBefore(':'))
+        onRunaway?.invoke(reason)
         return true
     }
 

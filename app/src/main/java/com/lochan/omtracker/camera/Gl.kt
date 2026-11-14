@@ -112,16 +112,6 @@ object GlUtil {
         return s
     }
 
-    /**
-     * Column-major 3x3 matrix mapping upright image coords (x, y, 1; top-left origin) to sensor coords,
-     * where [rotation] is the clockwise rotation that makes the sensor image upright.
-     */
-    fun uprightToSensor(rotation: Int): FloatArray = when (((rotation % 360) + 360) % 360) {
-        90 -> floatArrayOf(0f, -1f, 0f, 1f, 0f, 0f, 0f, 1f, 1f)    // u = y,     v = 1 - x
-        180 -> floatArrayOf(-1f, 0f, 0f, 0f, -1f, 0f, 1f, 1f, 1f)  // u = 1 - x, v = 1 - y
-        270 -> floatArrayOf(0f, 1f, 0f, -1f, 0f, 0f, 1f, 0f, 1f)   // u = 1 - y, v = x
-        else -> floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
-    }
 }
 
 /** Draws the camera texture with a 4x4 texture matrix (used for CameraX outputs such as the preview). */
@@ -182,13 +172,13 @@ class UprightProgram {
     private val uFlipY = GLES20.glGetUniformLocation(program, "uFlipY")
     private val sTexture = GLES20.glGetUniformLocation(program, "sTexture")
 
-    fun draw(texture: Int, texMatrix: FloatArray, uprightToSensor: FloatArray, flipY: Boolean) {
+    fun draw(texture: Int, texMatrix: FloatArray, uprightToTex: FloatArray, flipY: Boolean) {
         GLES20.glUseProgram(program)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texture)
         GLES20.glUniform1i(sTexture, 0)
         GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, texMatrix, 0)
-        GLES20.glUniformMatrix3fv(uRot, 1, false, uprightToSensor, 0)
+        GLES20.glUniformMatrix3fv(uRot, 1, false, uprightToTex, 0)
         GLES20.glUniform1f(uFlipY, if (flipY) 1f else 0f)
         GLES20.glEnableVertexAttribArray(aPosition)
         GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, 8, GlUtil.QUAD)

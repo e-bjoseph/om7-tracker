@@ -46,6 +46,8 @@ class FrameProcessor : SurfaceProcessor {
     private val outMatrix = FloatArray(16)
 
     @Volatile var analysisSink: AnalysisSink? = null
+    private var lastTexInfo = ""
+
     /** Clockwise rotation that turns the sensor image upright for the current device orientation. */
     @Volatile var uprightRotation: Int = 90
     @Volatile var analysisLongSide: Int = 640
@@ -136,6 +138,11 @@ class FrameProcessor : SurfaceProcessor {
         inp.surfaceTexture.getTransformMatrix(texMatrix)
         val ts = inp.surfaceTexture.timestamp
         frameCount++
+        val texInfo = TexMath.describe(texMatrix)
+        if (texInfo != lastTexInfo) {
+            lastTexInfo = texInfo
+            AppLog.i("GL", "Camera texture arrives $texInfo (taken into account for the tracker image)")
+        }
 
         val prog = previewProgram ?: return
         for ((out, es) in outputs) {
@@ -179,7 +186,7 @@ class FrameProcessor : SurfaceProcessor {
         e.makeCurrent(pbuffer)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
         GLES20.glViewport(0, 0, s.width, s.height)
-        uprightProgram?.draw(inp.texture, texMatrix, GlUtil.uprightToSensor(rot), flipY = true)
+        uprightProgram?.draw(inp.texture, texMatrix, TexMath.uprightToTexInput(rot, texMatrix), flipY = true)
         val buf = readBuffer ?: return
         buf.clear()
         GLES20.glReadPixels(0, 0, s.width, s.height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
@@ -239,7 +246,7 @@ class FrameProcessor : SurfaceProcessor {
         l.lastTs = ts
         e.makeCurrent(l.surface)
         GLES20.glViewport(0, 0, l.encoder.width, l.encoder.height)
-        uprightProgram?.draw(inp.texture, texMatrix, GlUtil.uprightToSensor(l.rotation), flipY = false)
+        uprightProgram?.draw(inp.texture, texMatrix, TexMath.uprightToTexInput(l.rotation, texMatrix), flipY = false)
         e.setPresentationTime(l.surface, l.frames * 1_000_000_000L / 30L)
         e.swap(l.surface)
         l.frames++

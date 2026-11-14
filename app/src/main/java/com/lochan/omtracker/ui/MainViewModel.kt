@@ -102,11 +102,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         gimbal.addSource(joystick)
         gimbal.addSource(script)
         link.onReady = { addr -> settings.update { it.copy(lastDevice = addr) } }
-        trackingCtl.onRunaway = { axis ->
+        trackingCtl.onRunaway = { reason ->
             tracker.setEnabled(false)
             settings.update { it.copy(directionChecked = false) }
             _ui.update { it.copy(tracking = false) }
-            toast("$axis turned the wrong way, so tracking stopped. Tap Track again to re-check directions.")
+            toast("Tracking stopped. $reason. Tap Track to try again (it re-checks directions first).")
         }
         viewModelScope.launch { buttons.events.collect { onGimbalButton(it) } }
         viewModelScope.launch { tracker.gestures.collect { onGesture(it) } }

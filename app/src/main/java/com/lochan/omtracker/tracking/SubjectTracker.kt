@@ -57,6 +57,8 @@ class SubjectTracker(private val context: Context, private val settings: Setting
     private var label = ""
     private var conf = 0f
     private var lastSeenNs = 0L
+    /** Last time the detector confirmed the tracked person/face/pet (NanoTrack alone can drift onto background). */
+    private var lastMatchNs = 0L
     private var lostSinceNs = 0L
     private var note: String? = null
     private var lastDets: List<Det> = emptyList()
@@ -169,7 +171,7 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         if (cfg.gestures && frameIndex % 6L == 0L) handleGestures(image, tNs)
 
         when (status) {
-            TrackStatus.TRACKING -> trackStep(bmp, tNs, detect)
+            TrackStatus.TRACKING -> trackStep(bmp, tNs, detect, cfg)
             TrackStatus.LOST -> lostStep(bmp, tNs, detect(), cfg)
             TrackStatus.SEARCHING -> searchStep(bmp, tNs, detect(), cfg)
             TrackStatus.IDLE -> if (cfg.showDetections && frameIndex % 8L == 0L) detect()
@@ -218,7 +220,7 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         statsFrames = 0
     }
 
-    private fun trackStep(bmp: Bitmap, tNs: Long, detect: () -> List<Det>) {
+    private fun trackStep(bmp: Bitmap, tNs: Long, detect: () -> List<Det>, cfg: AppSettings) {
         val nt = nano?.takeIf { it.isActive }
         var b: NRect? = null
         var c = 0f
@@ -238,7 +240,23 @@ class SubjectTracker(private val context: Context, private val settings: Setting
                     b = blend(cur, match.box, 0.3f)
                 }
                 lastSeenNs = tNs
+                lastMatchNs = tNs
             }
+        }
+        // Only for things the current detector can actually re-find (a tapped cup in Person mode can't be).
+        val redetectable = when {
+            label == "face" -> true
+            cfg.subject == SubjectType.PERSON -> label == "person"
+            cfg.subject == SubjectType.PET -> label in PETS
+            cfg.subject == SubjectType.OBJECT -> label != "object"
+            else -> false
+        }
+        if (redetectable && tNs - lastMatchNs > 3_000_000_000L) {
+            status = TrackStatus.LOST
+            lostSinceNs = tNs
+            note = "Subject lost — looking for it"
+            AppLog.d(TAG, "No $label detection for 3 s, treating it as lost (the box may have drifted)")
+            return
         }
         val nb = b
         if (nb != null && c >= 0.3f) {
@@ -303,6 +321,7 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         conf = score
         status = TrackStatus.TRACKING
         lastSeenNs = tNs
+        lastMatchNs = tNs
         note = null
         enabled = true
         fx.reset()
