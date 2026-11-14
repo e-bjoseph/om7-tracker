@@ -312,7 +312,47 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         setJoystick(0f, 0f)
     }
 
-    fun recenter() = toast(gimbal.recenter())
+    private var recenterJob: Job? = null
+
+    /**
+     * Recentre with speed commands (the OM 7 ignores the relative-angle command): turn the pan joint back to 0
+     * using its angle from the status push, and tilt back to level using the gimbal's own attitude. The status only
+     * updates about once a second, so it moves, re-checks, and corrects up to three times.
+     */
+    fun recenter() {
+        if (!link.isReady) { toast("Connect the gimbal first"); return }
+        if (recenterJob?.isActive == true) return
+        recenterJob = viewModelScope.launch { toast(recenterBySpeed()) }
+    }
+
+    private suspend fun recenterBySpeed(): String {
+        if (settings.value.panMotorSign == 0) return "Do one pan test move in Gimbal Lab first, or double-press the trigger to recentre."
+        repeat(3) { pass ->
+            val a = freshAttitude() ?: return "No status from the gimbal. Double-press the trigger to recentre."
+            val pm = a.panMotor ?: return "Pan angle not available. Double-press the trigger to recentre."
+            if (abs(pm) > 150f) return "Pan angle looks odd (%.0f°). Double-press the trigger to recentre.".format(pm)
+            val cfg = settings.value
+            val yaw = -pm * cfg.panMotorSign * (if (cfg.invertPan) -1f else 1f) // degrees to turn, + = right
+            val pitch = if (a.fromQuat) -a.pitch else 0f // degrees to tilt, + = up, back to level
+            if (abs(yaw) < 2f && abs(pitch) < 2f) return if (pass == 0) "Already centred" else "Centred"
+            val secs = (maxOf(abs(yaw), abs(pitch)) / 40f).coerceAtLeast(0.4f)
+            AppLog.i("Gimbal", "Recentre pass %d: turn %+.1f°, tilt %+.1f° over %.1f s (pan joint %.1f, pitch %.1f)".format(pass + 1, yaw, pitch, secs, pm, a.pitch))
+            gimbal.nudge(yaw / secs, pitch / secs, (secs * 1000).toLong())
+            delay((secs * 1000).toLong() + 300)
+        }
+        return "Centred (roughly)"
+    }
+
+    /** Waits for a status push that arrives after now (they come about once a second). */
+    private suspend fun freshAttitude(maxWaitMs: Long = 1800): Attitude? {
+        val since = SystemClock.uptimeMillis()
+        while (SystemClock.uptimeMillis() - since < maxWaitMs) {
+            val a = gimbal.attitude
+            if (a != null && a.atMs >= since) return a
+            delay(50)
+        }
+        return null
+    }
 
     private fun onGimbalButton(b: GimbalButton) {
         if (_ui.value.learn != null) return

@@ -225,19 +225,6 @@ class GimbalController(
         if (link.isReady) send(GimbalCmd.SET, GimbalCmd.SPEED, GimbalCmd.speed(0f, 0f, 0f, 0.1f), checked = false)
     }
 
-    /** Recentres pan using the pan-motor angle from the status push. Falls back to advice when unavailable. */
-    fun recenter(): String {
-        val a = attitude ?: return "No status from the gimbal yet. Double-press the trigger to recentre."
-        val pm = a.panMotor ?: return "Pan angle not available. Double-press the trigger to recentre."
-        val sign = settings.value.panMotorSign
-        if (sign == 0) return "Run the direction check in Gimbal Lab first, or double-press the trigger."
-        if (SystemClock.uptimeMillis() - a.atMs > 3000) return "Gimbal status is stale. Double-press the trigger."
-        val rawYaw = (-pm * sign).coerceIn(-170f, 170f)
-        if (abs(rawYaw) < 1f) return "Already centred"
-        val err = send(GimbalCmd.SET, GimbalCmd.ANGLE, GimbalCmd.angle(rawYaw, 0f, 0f, relative = true, durationS = (abs(rawYaw) / 45f).coerceIn(0.3f, 4f)))
-        return err ?: "Recentring…"
-    }
-
     private fun onBytes(bytes: ByteArray) {
         val list = synchronized(parser) { parser.feed(bytes) }
         for (f in list) {
@@ -278,7 +265,12 @@ class GimbalController(
     private fun parseAttitude(p: ByteArray) {
         val now = SystemClock.uptimeMillis()
         val a = StatusPush.parse(p, now) ?: return
-        if (attitude == null) AppLog.i("Gimbal", "First status: ${a.describe()}")
+        val prev = attitude
+        if (prev == null) AppLog.i("Gimbal", "First status: ${a.describe()}, flags %02X".format(a.limitFlags ?: 0))
+        val wasFlag = ((prev?.limitFlags ?: 0) and 0x80) != 0
+        val isFlag = ((a.limitFlags ?: 0) and 0x80) != 0
+        if (prev != null && wasFlag != isFlag) AppLog.w("Gimbal", "Status flag 0x80 turned ${if (isFlag) "ON (gimbal asleep/folded?)" else "off"}")
+        if (prev != null && prev.modeByte != a.modeByte) AppLog.d("Gimbal", "Status mode byte %02X → %02X".format(prev.modeByte ?: 0, a.modeByte ?: 0))
         attitude = a
         pushCount++
         val span = now - pushWindowStart

@@ -211,6 +211,12 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
                     } else {
                         Mono("yaw %.1f  pitch %.1f  roll %.1f  (%s)".format(a.yaw, a.pitch, a.roll, if (a.fromQuat) "from quaternion" else "bytes 0-5"))
                         Mono("b8 ${a.panMotor ?: "-"}  b20 ${a.tiltMotor ?: "-"}  flags ${a.limitFlags ?: "-"}  mode ${a.modeByte?.let { "0x%02X".format(it) } ?: "-"}")
+                        if (((a.limitFlags ?: 0) and 0x80) != 0) {
+                            Text(
+                                "Status flag 0x80 is on. The time it was on, the gimbal ignored every move. Is it asleep or folded? Press any button on it.",
+                                color = Warn, fontSize = 12.sp,
+                            )
+                        }
                         Text("Move the gimbal around and watch which numbers change. Updates about once a second.", color = Color.Gray, fontSize = 11.sp)
                         Mono("payload ${a.payloadSize} bytes, %.1f Hz".format(status.pushHz))
                     }
