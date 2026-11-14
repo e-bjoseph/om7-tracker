@@ -49,6 +49,7 @@ data class AppSettings(
     val deadzoneDeg: Float = 2.5f,
     val trackTilt: Boolean = true,
     val stickFraming: Boolean = true,
+    val nightPhoto: Boolean = false,
     val framingX: Float = 0.5f,
     val framingY: Float = 0.42f,
     /** Where the eyes sit when a face is followed (selfies): about a third of the way down. */
@@ -111,7 +112,7 @@ class SettingsStore(context: Context) {
         put("grid", s.grid); put("histogram", s.histogram); put("showDetections", s.showDetections)
         put("showTrackerView", s.showTrackerView)
         put("trackSpeed", s.trackSpeed.name); put("subject", s.subject.name); put("deadzoneDeg", s.deadzoneDeg.toDouble())
-        put("trackTilt", s.trackTilt); put("stickFraming", s.stickFraming); put("framingX", s.framingX.toDouble()); put("framingY", s.framingY.toDouble())
+        put("trackTilt", s.trackTilt); put("stickFraming", s.stickFraming); put("nightPhoto", s.nightPhoto); put("framingX", s.framingX.toDouble()); put("framingY", s.framingY.toDouble())
         put("faceFramingY", s.faceFramingY.toDouble())
         put("latencyFactor", s.latencyFactor.toDouble())
         put("gestures", s.gestures); put("gestureRecord", s.gestureRecord)
@@ -150,6 +151,7 @@ class SettingsStore(context: Context) {
             deadzoneDeg = f("deadzoneDeg", d.deadzoneDeg),
             trackTilt = j.optBoolean("trackTilt", d.trackTilt),
             stickFraming = j.optBoolean("stickFraming", d.stickFraming),
+            nightPhoto = j.optBoolean("nightPhoto", d.nightPhoto),
             framingX = f("framingX", d.framingX),
             framingY = f("framingY", d.framingY),
             faceFramingY = f("faceFramingY", d.faceFramingY),

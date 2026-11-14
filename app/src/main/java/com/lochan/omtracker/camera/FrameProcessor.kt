@@ -83,6 +83,55 @@ class FrameProcessor : SurfaceProcessor {
         return e
     }
 
+    // ---- input from a lens opened directly (DirectCamera), and its on-screen preview
+
+    private var directWin: Surface? = null
+    private var directEs: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var directW = 0
+    private var directH = 0
+
+    fun setDirectPreview(surface: Surface?, w: Int, h: Int) = handler.post {
+        if (directEs != EGL14.EGL_NO_SURFACE) { egl?.releaseSurface(directEs); directEs = EGL14.EGL_NO_SURFACE }
+        directWin = surface
+        directW = w
+        directH = h
+    }
+
+    fun openDirectInput(size: Size, ready: (Surface) -> Unit) = handler.post {
+        if (released) return@post
+        val e = try { ensureGl() } catch (t: Throwable) { AppLog.e("GL", "EGL init failed", t); return@post }
+        e.makeCurrent(pbuffer)
+        input?.surfaceTexture?.setOnFrameAvailableListener(null)
+        val tex = GlUtil.createOesTexture()
+        val st = SurfaceTexture(tex)
+        st.setDefaultBufferSize(size.width, size.height)
+        val surface = Surface(st)
+        val inp = Input(tex, st, surface, size)
+        input = inp
+        inputSize = size
+        st.setOnFrameAvailableListener({ onFrame(inp) }, handler)
+        AppLog.i("GL", "Lens stream into effect: ${size.width}x${size.height}")
+        ready(surface)
+    }
+
+    fun closeDirectInput() = handler.post {
+        val inp = input ?: return@post
+        inp.surfaceTexture.setOnFrameAvailableListener(null)
+        inp.surfaceTexture.release()
+        inp.surface.release()
+        egl?.let { it.makeCurrent(pbuffer); GLES20.glDeleteTextures(1, intArrayOf(inp.texture), 0) }
+        input = null
+    }
+
+    private fun drawDirect(e: EglCore, inp: Input) {
+        val win = directWin ?: return
+        if (directEs == EGL14.EGL_NO_SURFACE) directEs = e.createWindowSurface(win)
+        e.makeCurrent(directEs)
+        GLES20.glViewport(0, 0, directW, directH)
+        uprightProgram?.draw(inp.texture, texMatrix, TexMath.uprightToTexInput(uprightRotation, texMatrix), flipY = false)
+        e.swap(directEs)
+    }
+
     override fun onInputSurface(request: SurfaceRequest) {
         if (released) { request.willNotProvideSurface(); return }
         val e = try { ensureGl() } catch (t: Throwable) {
@@ -158,6 +207,9 @@ class FrameProcessor : SurfaceProcessor {
             }
         }
 
+        if (directWin != null && outputs.isEmpty()) {
+            try { drawDirect(e, inp) } catch (t: Throwable) { AppLog.w("GL", "Lens preview failed", t); directWin = null }
+        }
         val sink = analysisSink
         if (sink != null && !sink.isBusy()) {
             try { renderAnalysis(e, inp, sink, ts) } catch (t: Throwable) { AppLog.w("GL", "Analysis frame failed", t) }

@@ -73,11 +73,13 @@ class ZoomControl(
 
 /** The camera's zoom stops: the ultra-wide if there is one, 1×, 2× and 5× if the camera reaches them. */
 object ZoomStops {
-    fun stops(minZoom: Float, maxZoom: Float): List<Float> = buildList {
-        if (minZoom < 0.95f) add(minZoom.coerceAtLeast(0.5f))
+    /** Zoom stops: ultra-wide (if any), 1×, the real telephoto lens's factor (or 2×), then 5×. */
+    fun stops(minZoom: Float, maxZoom: Float, lensFactors: List<Float> = emptyList()): List<Float> = buildList {
+        if (minZoom < 0.95f) add(minZoom.coerceAtLeast(0.4f))
         add(1f)
-        if (maxZoom >= 2f) add(2f)
-        if (maxZoom >= 5f) add(5f)
+        val tele = lensFactors.filter { it > 1.3f }.minOrNull()
+        if (tele != null && maxZoom >= tele * 0.98f) add(tele) else if (maxZoom >= 2f) add(2f)
+        if (maxZoom >= 5f && (tele == null || tele < 4f)) add(5f)
     }
 
     /** The next stop from [zoom] going [up] (a few % past a stop counts as being on it), or null at the end. */

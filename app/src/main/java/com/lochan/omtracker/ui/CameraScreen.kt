@@ -99,7 +99,7 @@ fun CameraScreen(vm: MainViewModel, hasCamera: Boolean, onRequestPermissions: ()
     }
 
     if (hasCamera) {
-        LaunchedEffect(ui.mode, ui.lensFacing, ui.lensKey, settings.video, settings.highBitrate) { vm.bindCamera(owner, previewView) }
+        LaunchedEffect(ui.mode, ui.lensFacing, ui.lensKey, settings.nightPhoto, settings.video, settings.highBitrate) { vm.bindCamera(owner, previewView) }
     }
     LaunchedEffect(ui.message) {
         if (ui.message != null) {
@@ -111,6 +111,15 @@ fun CameraScreen(vm: MainViewModel, hasCamera: Boolean, onRequestPermissions: ()
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         if (hasCamera) {
             AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+            if (cam.direct) AndroidView(factory = { ctx ->
+                android.view.SurfaceView(ctx).apply {
+                    holder.addCallback(object : android.view.SurfaceHolder.Callback {
+                        override fun surfaceCreated(h: android.view.SurfaceHolder) {}
+                        override fun surfaceChanged(h: android.view.SurfaceHolder, f: Int, w: Int, hh: Int) = vm.engine.setDirectSurface(h.surface, w, hh)
+                        override fun surfaceDestroyed(h: android.view.SurfaceHolder) = vm.engine.setDirectSurface(null, 0, 0)
+                    })
+                }
+            }, modifier = Modifier.fillMaxSize())
         } else {
             Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("Camera, microphone and Bluetooth access are needed.", color = Color.White, textAlign = TextAlign.Center)
@@ -325,7 +334,8 @@ private fun ShutterButton(mode: CaptureMode, recording: Boolean, busy: Boolean, 
 
 @Composable
 private fun ZoomChips(vm: MainViewModel, cam: CameraUiState, vertical: Boolean) {
-    val stops = ZoomStops.stops(cam.minZoom, cam.maxZoom) // the same stops a quick push of the zoom slider jumps between
+    val factors = remember(cam.direct, cam.lensFactor) { vm.engine.sideLenses().map { it.factor } }
+    val stops = ZoomStops.stops(cam.minZoom, cam.maxZoom, factors) // the same stops a quick push of the zoom slider jumps between
     val content: @Composable () -> Unit = {
         stops.forEach { z ->
             val active = abs(cam.zoom - z) < 0.05f
@@ -333,7 +343,7 @@ private fun ZoomChips(vm: MainViewModel, cam: CameraUiState, vertical: Boolean) 
                 if (z < 1f) "%.1fx".format(z) else "${z.roundToInt()}x",
                 color = if (active) Color.White else Panel,
                 textColor = if (active) Color.Black else Color.White,
-                onClick = { vm.engine.setZoom(z) },
+                onClick = { vm.engine.setZoom(z, switchLens = true) },
             )
         }
         if (stops.none { abs(cam.zoom - it) < 0.05f }) Pill("%.1fx".format(cam.zoom), color = Color.White, textColor = Color.Black)

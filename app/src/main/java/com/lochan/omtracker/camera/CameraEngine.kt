@@ -99,6 +99,8 @@ data class CameraUiState(
     val evStep: Float = 0f,
     val manual: ManualControls = ManualControls(),
     val caps: ManualCaps? = null,
+    val direct: Boolean = false,
+    val lensFactor: Float = 1f,
 )
 
 /** Owns CameraX: binds the right use cases per mode, records, takes photos, exposes zoom/focus/pro controls. */
@@ -115,9 +117,18 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
     private var recording: Recording? = null
     private var lapseEncoder: LapseEncoder? = null
     private var zoomLive: LiveData<ZoomState>? = null
+    private var direct: DirectCamera? = null
+    private var extensions: androidx.camera.extensions.ExtensionsManager? = null
+    private var directPreview: Triple<Surface, Int, Int>? = null
+    @Volatile var lensFactor = 1f; private set
+    private var lensKey: String? = null
+    /** Asked to change lens for a zoom level (key, zoom); the owner of the lens choice rebinds. */
+    var onLensWanted: ((String?, Float) -> Unit)? = null
+    /** Zoom to set once the next bind is done (after a lens change). */
+    @Volatile var pendingZoom: Float? = null
     private val zoomObserver = Observer<ZoomState> { z ->
         zoomRatio = z.zoomRatio
-        state.update { it.copy(zoom = z.zoomRatio, minZoom = z.minZoomRatio, maxZoom = z.maxZoomRatio) }
+        publishZoom(z.minZoomRatio, z.maxZoomRatio)
     }
 
     val state = MutableStateFlow(CameraUiState())
@@ -140,7 +151,19 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         future.addListener({
             try {
                 provider = future.get()
+                if (settings.value.nightPhoto && extensions == null) {
+                    val ef = androidx.camera.extensions.ExtensionsManager.getInstanceAsync(context, provider!!)
+                    ef.addListener({
+                        extensions = try { ef.get() } catch (t: Throwable) { null }
+                        try { doBind(owner, previewView, mode, lensFacing, lensKey) } catch (t: Throwable) {
+                            AppLog.e(TAG, "Camera bind failed", t)
+                            state.update { it.copy(bound = false, error = "Camera error: ${t.message}") }
+                        }
+                    }, mainExecutor)
+                    return@addListener
+                }
                 doBind(owner, previewView, mode, lensFacing, lensKey)
+                pendingZoom?.let { z -> pendingZoom = null; android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ setZoom(z) }, 400) }
             } catch (t: Throwable) {
                 AppLog.e(TAG, "Camera bind failed", t)
                 state.update { it.copy(bound = false, error = "Camera error: ${t.message}") }
@@ -155,6 +178,20 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         this.lensFacing = lensFacing
         zoomLive?.removeObserver(zoomObserver)
         p.unbindAll()
+        direct?.close()
+        direct = null
+        this.lensKey = lensKey
+        val lens = lensKey?.let { k -> lenses().firstOrNull { it.key == k } }
+        lensFactor = lens?.factor ?: 1f
+        if (lens?.hidden == true) {
+            if (mode == CaptureMode.VIDEO || mode == CaptureMode.PHOTO || mode == CaptureMode.DYNAMIC_ZOOM) {
+                bindDirect(lens, mode)
+                return
+            }
+            AppLog.w(TAG, "${lens.label} works in photo and video only, using the main lens for $mode")
+            lensFactor = 1f
+            this.lensKey = null
+        }
         preview = null
         videoCapture = null
         imageCapture = null
@@ -165,6 +202,7 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         if (!p.hasCamera(selector)) {
             AppLog.w(TAG, "Lens $lensKey not available, using the default one")
             selector = selectorFor(lensFacing, null)
+            lensFactor = 1f
         }
         if (!p.hasCamera(selector)) {
             state.update { it.copy(bound = false, error = "No camera for this lens") }
@@ -208,7 +246,22 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         pv.setSurfaceProvider(previewView.surfaceProvider)
         preview = pv
 
-        val cam = p.bindToLifecycle(owner, selector, group.build())
+        val night = mode == CaptureMode.PHOTO && cfg.nightPhoto
+        val ext = extensions
+        val bindSel = if (night && ext != null && ext.isExtensionAvailable(selector, androidx.camera.extensions.ExtensionMode.NIGHT))
+            ext.getExtensionEnabledCameraSelector(selector, androidx.camera.extensions.ExtensionMode.NIGHT) else selector
+        val cam = try {
+            p.bindToLifecycle(owner, bindSel, group.build())
+        } catch (t: Throwable) {
+            if (bindSel === selector) throw t
+            // Night mode can't run with our tracking effect: bind it plain (tracking pauses in Night photo).
+            AppLog.w(TAG, "Night mode without tracking: ${t.message}")
+            p.unbindAll()
+            val g2 = UseCaseGroup.Builder().addUseCase(pv)
+            imageCapture?.let { g2.addUseCase(it) }
+            p.bindToLifecycle(owner, bindSel, g2.build())
+        }
+        if (bindSel !== selector) AppLog.i(TAG, "Night mode on")
         camera = cam
         readCharacteristics(cam)
         zoomLive = cam.cameraInfo.zoomState.also { it.observe(owner, zoomObserver) }
@@ -217,6 +270,7 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         state.update {
             it.copy(
                 bound = true,
+                direct = false,
                 error = null,
                 videoLabel = describe(cfg, mode, fps),
                 evIndex = ex.exposureCompensationIndex,
@@ -369,14 +423,40 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
     /** tan(half of the field of view) along the long side of the frame, at the current zoom. */
     fun tanHalfLong(): Float = tanHalfLongBase / zoomRatio.coerceAtLeast(0.3f)
 
-    fun currentZoom(): Float = zoomRatio
+    fun currentZoom(): Float = zoomRatio * lensFactor
 
-    fun setZoom(ratio: Float) {
-        val s = state.value
-        val r = if (s.maxZoom > s.minZoom) ratio.coerceIn(s.minZoom, s.maxZoom) else ratio
-        zoomTarget = r
+    /** If another lens on this side suits zoom [ratio] better (and we're not recording), asks for it: true. */
+    fun switchFor(ratio: Float): Boolean {
+        if (state.value.recording) return false
+        val side = sideLenses()
+        if (side.size < 2) return false
+        val want = side.filter { it.factor <= ratio * 1.04f }.maxByOrNull { it.factor } ?: side.minBy { it.factor }
+        val main = side.firstOrNull { !it.hidden }?.key
+        val cur = if (direct != null) lensKey else main
+        if (want.key == cur || (!want.hidden && direct == null)) return false
+        AppLog.i(TAG, "Zoom %.1f×: switching to ${want.label}".format(ratio))
+        pendingZoom = ratio
+        onLensWanted?.invoke(if (want.hidden) want.key else null, ratio)
+        return true
+    }
+
+    /**
+     * Sets the zoom the user sees (lens factor × digital zoom). With [switchLens] (a zoom stop, not a held
+     * slider) and while not recording, picks the lens that suits it best: the longest one not past the zoom.
+     */
+    fun setZoom(ratio: Float, switchLens: Boolean = false) {
+        if (switchLens && switchFor(ratio)) return
+        val digital = (ratio / lensFactor).coerceIn(digitalMin, maxOf(digitalMin, digitalMax))
+        zoomTarget = digital * lensFactor
         zoomTargetAtMs = SystemClock.uptimeMillis()
-        camera?.cameraControl?.setZoomRatio(r)
+        val d = direct
+        if (d != null) {
+            d.setZoom(digital)
+            zoomRatio = d.zoom
+            state.update { it.copy(zoom = zoomRatio * lensFactor) }
+        } else {
+            camera?.cameraControl?.setZoomRatio(digital)
+        }
     }
 
     /**
@@ -396,6 +476,7 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
     fun setEv(index: Int) {
         camera?.cameraControl?.setExposureCompensationIndex(index)
         state.update { it.copy(evIndex = index) }
+        direct?.refresh()
     }
 
     @Volatile private var subjectRegion: NRect? = null
@@ -418,6 +499,7 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
 
     /** Manual Pro settings plus the subject's focus/exposure regions, as one set of Camera2 options. */
     private fun pushOptions() {
+        direct?.let { it.refresh(); return }
         val cam = camera ?: return
         val m = state.value.manual
         val effect = settings.value.colorEffect
@@ -489,6 +571,19 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
 
     @SuppressLint("MissingPermission")
     fun startVideo(): Boolean {
+        direct?.let { d ->
+            if (state.value.recording) return true
+            val cfg = settings.value
+            val micOk = ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            val rate = if (cfg.highBitrate) (if (cfg.video.uhd) 80_000_000 else 24_000_000) else (if (cfg.video.uhd) 45_000_000 else 16_000_000)
+            d.startRecording(cfg.video.uhd, rate, cfg.audio && micOk, processor.uprightRotation, "OMT_${stamp()}.mp4") { ok ->
+                mainExecutor.execute {
+                    if (ok) state.update { it.copy(recording = true, lapse = false, recordStartMs = android.os.SystemClock.elapsedRealtime(), recordedMs = 0) }
+                    else state.update { it.copy(error = "Recording on this lens failed") }
+                }
+            }
+            return true
+        }
         val vc = videoCapture ?: return false
         if (recording != null) return true
         val values = ContentValues().apply {
@@ -545,6 +640,11 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
     }
 
     fun stopRecording() {
+        direct?.let { d ->
+            if (state.value.recording && !state.value.lapse) d.stopRecording { uri ->
+                mainExecutor.execute { state.update { it.copy(recording = false, lastMedia = uri ?: it.lastMedia) }; AppLog.i(TAG, "Recording saved: $uri") }
+            }
+        }
         recording?.stop()
         val enc = lapseEncoder
         if (enc != null) {
@@ -558,6 +658,12 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
     }
 
     fun takePhoto(relativePath: String = "Pictures/OMTracker", onDone: (Uri?) -> Unit = {}) {
+        direct?.let { d ->
+            d.takePhoto(processor.uprightRotation, relativePath, "OMT_${stamp()}.jpg") { uri ->
+                mainExecutor.execute { state.update { it.copy(lastMedia = uri ?: it.lastMedia) }; onDone(uri) }
+            }
+            return
+        }
         val ic = imageCapture
         if (ic == null) { onDone(null); return }
         val values = ContentValues().apply {
@@ -582,7 +688,7 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
     // ---------------------------------------------------------------- diagnostics
 
     fun report(): String {
-        val cam = camera ?: return "Camera not bound"
+        val cam = camera ?: return if (direct != null) "Direct lens: camera ${direct?.id}, ×%.2f, zoom %.2f\nLens choices: ${lenses().joinToString { it.key + " " + it.label + (if (it.hidden) " ×%.2f".format(it.factor) else "") }}".format(lensFactor, zoomRatio) else "Camera not bound"
         return try {
             val c2 = Camera2CameraInfo.from(cam.cameraInfo)
             val level = when (c2.getCameraCharacteristic(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
@@ -615,7 +721,7 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
                 appendLine("Timestamp source: $tsSource (0 = unknown, 1 = realtime)")
                 appendLine("Zoom: $zoomRatio (range ${state.value.minZoom}–${state.value.maxZoom})")
                 appendLine("All cameras: ${cameraList()}")
-                appendLine("Lens choices: ${lenses().joinToString { it.key + " " + it.label }}")
+                appendLine("Lens choices: ${lenses().joinToString { it.key + " " + it.label + (if (it.hidden) " x" + "%.2f".format(it.factor) else "") }}")
                 appendLine("Camera id probe: ${try { probeIds() } catch (t: Throwable) { "failed" }}")
             }
         } catch (t: Throwable) {
@@ -624,10 +730,13 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
     }
 
     /** One selectable lens: a listed camera id, or a lens inside a combined (logical) camera. */
-    data class Lens(val key: String, val label: String, val facing: Int, val cameraId: String, val physicalId: String?)
+    data class Lens(val key: String, val label: String, val facing: Int, val cameraId: String, val physicalId: String?, val hidden: Boolean = false, val factor: Float = 1f)
 
     /** Every lens the phone lets an app use, found from the camera list (id and the lenses inside combined cameras). */
-    fun lenses(): List<Lens> = try {
+    @Volatile private var lensCache: List<Lens>? = null
+    fun lenses(): List<Lens> = lensCache ?: findLenses().also { if (it.isNotEmpty()) lensCache = it }
+
+    private fun findLenses(): List<Lens> = try {
         val cm = context.getSystemService(CameraManager::class.java)
         val out = ArrayList<Lens>()
         for (id in cm.cameraIdList) {
@@ -646,11 +755,106 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
             }
             out += Lens(id, lensName(facing, ch) + if (phys.size > 1) " (auto)" else "", facing, id, null)
         }
+        // Lenses the phone leaves off the list but lets apps open (ultra-wide, telephoto): ids just past the list.
+        val listed = cm.cameraIdList.toSet()
+        val mainEq = out.associate { it.facing to eqFocal(cm.getCameraCharacteristics(it.cameraId)) }
+        for (n in 0..9) {
+            val id = n.toString()
+            if (id in listed) continue
+            val ch = try { cm.getCameraCharacteristics(id) } catch (t: Throwable) { continue }
+            val facing = when (ch.get(CameraCharacteristics.LENS_FACING)) {
+                CameraCharacteristics.LENS_FACING_BACK -> CameraSelector.LENS_FACING_BACK
+                CameraCharacteristics.LENS_FACING_FRONT -> CameraSelector.LENS_FACING_FRONT
+                else -> continue
+            }
+            val eq = eqFocal(ch) ?: continue
+            val base = mainEq[facing] ?: continue
+            val factor = eq / base
+            if (kotlin.math.abs(factor - 1f) < 0.1f) continue // the main lens again
+            if (out.any { it.hidden && it.facing == facing && kotlin.math.abs(it.factor - factor) < 0.1f }) continue
+            out += Lens(id, lensName(facing, ch), facing, id, null, hidden = true, factor = factor)
+        }
         out
     } catch (t: Throwable) {
         AppLog.w(TAG, "Lens list failed: ${t.message}")
         emptyList()
     }
+
+    private fun eqFocal(ch: CameraCharacteristics): Float? {
+        val f = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
+        val s = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+        val d = kotlin.math.sqrt(s.width * s.width + s.height * s.height)
+        return if (d > 0f) f * 43.27f / d else null
+    }
+
+    /** Lenses on one side with their zoom factor (main = 1): the zoom stops and lens switches come from these. */
+    fun sideLenses(facing: Int = lensFacing): List<Lens> {
+        val all = lenses().filter { it.facing == facing && it.physicalId == null }
+        return all.filter { it.hidden } + all.filter { !it.hidden }.take(1)
+    }
+
+    private fun bindDirect(lens: Lens, mode: CaptureMode) {
+        camera = null
+        val d = try { DirectCamera(context, lens.cameraId, processor, mode.isPhoto) { msg ->
+            AppLog.e(TAG, msg)
+            mainExecutor.execute { state.update { it.copy(error = msg) } }
+        } } catch (t: Throwable) {
+            state.update { it.copy(bound = false, error = "Lens error: ${t.message}") }
+            return
+        }
+        direct = d
+        d.fps = settings.value.video.fps.takeIf { it == 30 || it == 24 } ?: 30
+        d.options = { b -> directOptions(b) }
+        sensorOrientation = d.sensorOrientation
+        d.tanHalfLong?.let { tanHalfLongBase = it }
+        zoomRatio = 1f
+        updateUprightRotation()
+        directPreview?.let { (sf, w, h) -> processor.setDirectPreview(sf, w, h) }
+        d.open()
+        val cfg = settings.value
+        state.update {
+            it.copy(bound = true, direct = true, error = null, caps = null,
+                videoLabel = if (mode.isPhoto) "Photo 4:3 · ${lens.label}" else (if (cfg.video.uhd) "4K" else "1080p") + " ${d.fps} · ${lens.label}")
+        }
+        publishZoom(d.zoomRange.lower, d.zoomRange.upper)
+        AppLog.i(TAG, "Bound $mode on ${lens.label} (camera ${lens.cameraId}, ×%.2f), zoom %.1f–%.1f".format(lens.factor, d.zoomRange.lower, d.zoomRange.upper))
+    }
+
+    private fun directOptions(b: CaptureRequest.Builder) {
+        val m = state.value.manual
+        if (m.iso != null || m.shutterNs != null) {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, m.iso ?: 200)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, m.shutterNs ?: 16_666_667L)
+        }
+        if (m.focusDiopters != null) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, m.focusDiopters)
+        }
+        if (m.awbMode != CaptureRequest.CONTROL_AWB_MODE_AUTO) b.set(CaptureRequest.CONTROL_AWB_MODE, m.awbMode)
+        val effect = settings.value.colorEffect
+        if (effect != 0) b.set(CaptureRequest.CONTROL_EFFECT_MODE, effect)
+        b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, state.value.evIndex)
+    }
+
+    /** The screen surface that shows a directly opened lens (null when it goes away). */
+    fun setDirectSurface(surface: Surface?, w: Int, h: Int) {
+        directPreview = surface?.let { Triple(it, w, h) }
+        processor.setDirectPreview(surface, w, h)
+    }
+
+    /** Zoom shown to the user: the lens's own factor times its digital zoom; range across this side's lenses. */
+    private fun publishZoom(minDigital: Float, maxDigital: Float) {
+        val side = try { sideLenses() } catch (t: Throwable) { emptyList() }
+        val canSwitch = !state.value.recording && side.size > 1
+        val lo = if (canSwitch) side.minOf { it.factor } else lensFactor * minDigital
+        val hi = maxOf(lensFactor * maxDigital, if (canSwitch) side.maxOf { it.factor } else 0f)
+        digitalMin = minDigital
+        digitalMax = maxDigital
+        state.update { it.copy(zoom = zoomRatio * lensFactor, minZoom = lo, maxZoom = hi, lensFactor = lensFactor) }
+    }
+    private var digitalMin = 1f
+    private var digitalMax = 1f
 
     private fun lensName(facing: Int, ch: CameraCharacteristics): String {
         val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
@@ -707,6 +911,8 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
     fun release() {
         try { stopRecording() } catch (_: Throwable) {}
         try { provider?.unbindAll() } catch (_: Throwable) {}
+        direct?.close()
+        direct = null
         processor.release()
     }
 

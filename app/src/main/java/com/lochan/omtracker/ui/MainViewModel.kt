@@ -150,6 +150,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch { watchHeat() }
         viewModelScope.launch { meterOnSubject() }
+        engine.onLensWanted = { key, _ -> _ui.update { it.copy(lensKey = key) } }
         autoConnect()
     }
 
@@ -528,10 +529,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (out.jump != 0) {
                 val cam = engine.state.value
                 val from = goal ?: engine.zoomNow()
-                ZoomStops.next(ZoomStops.stops(cam.minZoom, cam.maxZoom), from, out.jump > 0)?.let {
+                ZoomStops.next(ZoomStops.stops(cam.minZoom, cam.maxZoom, engine.sideLenses().map { it.factor }), from, out.jump > 0)?.let {
                     AppLog.d("Buttons", "Zoom slider quick push: %.2f× → %.2f×".format(from, it))
-                    goal = it
-                    goalAt = now
+                    if (engine.switchFor(it)) goal = null else { goal = it; goalAt = now }
                 }
             }
             if (out.speed != 0f) goal = null // holding: back to smooth zooming

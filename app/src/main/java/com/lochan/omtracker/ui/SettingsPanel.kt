@@ -58,6 +58,7 @@ fun SettingsPanel(vm: MainViewModel, s: AppSettings, onClose: () -> Unit) {
 
             item { Section("Video") }
             item { Choice("Resolution", VideoPreset.entries.toList(), s.video, { it.label }) { v -> set { it.copy(video = v) } } }
+            item { Toggle("Night photo", "Phone's own Night mode in Photo (main lens). Tracking pauses while it's on.", s.nightPhoto) { v -> set { it.copy(nightPhoto = v) } } }
             item { Toggle("High bitrate", "Bigger files, more detail", s.highBitrate) { v -> set { it.copy(highBitrate = v) } } }
             item { Toggle("Record audio", null, s.audio) { v -> set { it.copy(audio = v) } } }
             item { Choice("Countdown", listOf(0, 3, 5, 10), s.countdownS, { if (it == 0) "Off" else "${it}s" }) { v -> set { it.copy(countdownS = v) } } }
