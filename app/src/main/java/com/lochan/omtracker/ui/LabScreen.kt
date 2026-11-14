@@ -1,0 +1,279 @@
+package com.lochan.omtracker.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lochan.omtracker.core.AppLog
+import com.lochan.omtracker.gimbal.GimbalButton
+import com.lochan.omtracker.gimbal.PacketMonitor
+import kotlinx.coroutines.delay
+
+/** Phase 1 tools on the phone: connect, test moves, watch packets, learn buttons, export a log. */
+@Composable
+fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
+    BackHandler(onBack = onBack)
+    val context = LocalContext.current
+    val ui by vm.ui.collectAsStateWithLifecycle()
+    val status by vm.gimbal.status.collectAsStateWithLifecycle()
+    val found by vm.link.found.collectAsStateWithLifecycle()
+    val sigs by vm.buttons.sigs.collectAsStateWithLifecycle()
+    val settings by vm.settings.flow.collectAsStateWithLifecycle()
+    var rows by remember { mutableStateOf(emptyList<PacketMonitor.Row>()) }
+    var logLines by remember { mutableStateOf(emptyList<String>()) }
+    var lastEvent by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        while (true) {
+            rows = vm.monitor.rows()
+            logLines = AppLog.snapshot(60)
+            delay(500)
+        }
+    }
+    LaunchedEffect(Unit) { vm.buttons.events.collect { lastEvent = "${it.label} at ${System.currentTimeMillis() % 100000}" } }
+
+    Surface(Modifier.fillMaxSize(), color = Color(0xFF0B0D10)) {
+        LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White) }
+                    Text("Gimbal Lab", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Button(onClick = { vm.emergencyStop() }, colors = ButtonDefaults.buttonColors(containerColor = Danger)) { Text("STOP", color = Color.White) }
+                }
+            }
+
+            if (ui.crashed) item {
+                Card("The app crashed last time") {
+                    Text("Export the log below and send it so the bug can be fixed.", color = Color.White, fontSize = 13.sp)
+                }
+            }
+
+            item {
+                Card("1 · Connect") {
+                    val info = status.link
+                    Text("State: ${info.state}${info.message?.let { " — $it" } ?: ""}", color = Color.White, fontSize = 13.sp)
+                    Text("Device: ${info.name ?: "-"} ${info.address ?: ""}   MTU ${info.mtu}", color = Color.Gray, fontSize = 12.sp)
+                    Text("Close DJI Mimo first. Only one app can control the gimbal.", color = Warn, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { vm.scan() }) { Text("Scan") }
+                        OutlinedButton(onClick = { vm.disconnect(false) }) { Text("Disconnect") }
+                        OutlinedButton(onClick = { vm.disconnect(true) }) { Text("Forget") }
+                    }
+                    found.take(8).forEach { f ->
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Column(Modifier.weight(1f)) {
+                                Text(f.name + if (f.likelyGimbal) "  ← likely the gimbal" else "", color = if (f.likelyGimbal) Accent else Color.White, fontSize = 14.sp)
+                                Text("${f.address}  ${f.rssi} dBm${if (f.hasGimbalService) "  FFF0" else ""}", color = Color.Gray, fontSize = 11.sp)
+                            }
+                            TextButton(onClick = { vm.connect(f.address) }) { Text("Connect") }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card("2 · Test moves (slow)") {
+                    Text("Each tap moves for 0.6 s. Keep the phone mounted and clear space around it.", color = Color.Gray, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(10, 20).forEach { v ->
+                            OutlinedButton(onClick = { vm.nudge(-v.toFloat(), 0f) }) { Text("◀ $v°/s") }
+                            OutlinedButton(onClick = { vm.nudge(v.toFloat(), 0f) }) { Text("$v°/s ▶") }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { vm.nudge(0f, 10f) }) { Text("▲ tilt up") }
+                        OutlinedButton(onClick = { vm.nudge(0f, -10f) }) { Text("▼ tilt down") }
+                        OutlinedButton(onClick = { vm.recenter() }) { Text("Recentre") }
+                    }
+                    ui.axisPrompt?.let { q ->
+                        Text(q, color = Warn, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { vm.answerAxis(true) }) { Text("Yes") }
+                            OutlinedButton(onClick = { vm.answerAxis(false) }) { Text("No, opposite way") }
+                        }
+                    }
+                    Text(
+                        "Invert pan: ${settings.invertPan}, invert tilt: ${settings.invertTilt}, pan sign: ${settings.panMotorSign}, tilt sign: ${settings.tiltMotorSign}",
+                        color = Color.Gray, fontSize = 11.sp,
+                    )
+                }
+            }
+
+            item {
+                Card("3 · Gimbal status") {
+                    val a = status.attitude
+                    if (a == null) {
+                        Text("No status messages yet (expected: command set 04, id 05).", color = Color.Gray, fontSize = 12.sp)
+                    } else {
+                        Mono("pitch %.1f  roll %.1f  yaw %.1f".format(a.pitch, a.roll, a.yaw))
+                        Mono("pan motor ${a.panMotor ?: "-"}  tilt motor ${a.tiltMotor ?: "-"}  limits ${a.limitFlags ?: "-"}  mode ${a.modeByte?.let { "0x%02X".format(it) } ?: "-"}")
+                        Mono("payload ${a.payloadSize} bytes, %.1f Hz".format(status.pushHz))
+                    }
+                    Mono("rx ${status.rxFrames}  tx ${status.txFrames}  crc errors ${status.crcErrors}  write fails ${status.writeFailures}")
+                    Mono("source: ${status.source ?: "-"}  cmd %.1f / %.1f °/s".format(status.yawCmd, status.pitchCmd))
+                }
+            }
+
+            item {
+                Card("4 · Learn the gimbal's buttons") {
+                    Text("For each button: tap Learn, keep still for 3 s, then press that button 2–3 times.", color = Color.Gray, fontSize = 12.sp)
+                    if (lastEvent.isNotEmpty()) Text("Last button event: $lastEvent", color = Accent, fontSize = 12.sp)
+                    GimbalButton.entries.forEach { b ->
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Column(Modifier.weight(1f)) {
+                                Text(b.label, color = Color.White, fontSize = 14.sp)
+                                Text(sigs[b]?.describe() ?: "not learned", color = if (sigs[b] != null) Accent else Color.Gray, fontSize = 11.sp)
+                            }
+                            TextButton(onClick = { vm.learn(b) }) { Text("Learn") }
+                            if (sigs[b] != null) TextButton(onClick = { vm.buttons.clear(b) }) { Text("Clear") }
+                        }
+                    }
+                    ui.learn?.let { l ->
+                        Text("${l.button.label}: ${l.phase}", color = Warn, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        l.candidates.forEach { c ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("${c.sig.describe()}  (score ${c.score.toInt()}, presses ${c.hits})", color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                TextButton(onClick = { vm.acceptCandidate(l.button, c) }) { Text("Use") }
+                            }
+                        }
+                        if (!l.running) TextButton(onClick = { vm.cancelLearn() }) { Text("Cancel") }
+                    }
+                }
+            }
+
+            item {
+                Card("5 · Live packets") {
+                    Text("Changed bytes are highlighted. Press a gimbal button and watch which row changes.", color = Color.Gray, fontSize = 12.sp)
+                    Row { TextButton(onClick = { vm.monitor.clear() }) { Text("Clear") } }
+                    rows.forEach { r -> PacketRow(r) }
+                }
+            }
+
+            item { RawSender(vm) }
+
+            item {
+                Card("7 · Experimental (from other models, unconfirmed on OM 7)") {
+                    Text("Follow mode via command 4C. Only 0–2 are allowed (3 may start auto-calibration).", color = Color.Gray, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        (0..2).forEach { m -> OutlinedButton(onClick = { vm.sendMode(m) }) { Text("Mode $m") } }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { vm.sendOrientation(true) }) { Text("Portrait") }
+                        OutlinedButton(onClick = { vm.sendOrientation(false) }) { Text("Landscape") }
+                    }
+                    Text("Tracker image rotation fix (if boxes look rotated in Tracker view):", color = Color.Gray, fontSize = 12.sp)
+                    Choice("Extra rotation", listOf(0, 90, 180, 270), settings.analysisRotationOffset, { "$it°" }) { v ->
+                        vm.updateSettings { it.copy(analysisRotationOffset = v) }
+                    }
+                }
+            }
+
+            item {
+                Card("8 · Camera") {
+                    Mono(vm.engine.report())
+                }
+            }
+
+            item {
+                Card("9 · Log") {
+                    Button(onClick = { vm.exportLog(context) }) { Text("Export & share log") }
+                    Spacer(Modifier.height(6.dp))
+                    logLines.takeLast(40).forEach { Text(it, color = Color(0xFFB0B6C0), fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                }
+            }
+            item { Spacer(Modifier.height(40.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun Card(title: String, content: @Composable () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().background(Color(0xFF15181D), RoundedCornerShape(12.dp)).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        content()
+    }
+}
+
+@Composable
+private fun Mono(text: String) {
+    Text(text, color = Color(0xFFD0D6E0), fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+}
+
+@Composable
+private fun PacketRow(r: PacketMonitor.Row) {
+    val head = "%02X→%02X %02X/%02X  n=%d  %.1fHz  ".format(r.sender, r.receiver, r.cmdSet, r.cmdId, r.count, r.hz)
+    val text = buildAnnotatedString {
+        withStyle(SpanStyle(color = Color.Gray)) { append(head) }
+        r.payload.forEachIndexed { i, b ->
+            val changed = i < r.changed.size && r.changed[i]
+            withStyle(SpanStyle(color = if (changed) Warn else Color(0xFFD0D6E0), fontWeight = if (changed) FontWeight.Bold else FontWeight.Normal)) {
+                append("%02X ".format(b.toInt() and 0xFF))
+            }
+        }
+    }
+    Row(Modifier.horizontalScroll(rememberScrollState())) {
+        Text(text, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+    }
+}
+
+@Composable
+private fun RawSender(vm: MainViewModel) {
+    var set by remember { mutableStateOf("04") }
+    var id by remember { mutableStateOf("0C") }
+    var payload by remember { mutableStateOf("64 00 00 00 00 00 80 05") }
+    var result by remember { mutableStateOf("") }
+    Card("6 · Send a command (safe list only)") {
+        Text("Only motion commands in set 04 are allowed. Default: pan right 10°/s for 0.5 s.", color = Color.Gray, fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(set, { set = it }, label = { Text("Set") }, modifier = Modifier.width(80.dp), singleLine = true)
+            OutlinedTextField(id, { id = it }, label = { Text("ID") }, modifier = Modifier.width(80.dp), singleLine = true)
+        }
+        OutlinedTextField(payload, { payload = it }, label = { Text("Payload (hex)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { result = vm.sendRaw(set, id, payload) }) { Text("Send") }
+            Text(result, color = if (result == "Sent") Accent else Warn, fontSize = 12.sp)
+        }
+    }
+}

@@ -1,0 +1,482 @@
+package com.lochan.omtracker.camera
+
+import android.annotation.SuppressLint
+import android.content.ContentValues
+import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
+import android.net.Uri
+import android.provider.MediaStore
+import android.util.Range
+import android.util.Size
+import android.view.Surface
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.AspectRatio
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.DynamicRange
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.ZoomState
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.Observer
+import com.lochan.omtracker.core.AppLog
+import com.lochan.omtracker.core.AppSettings
+import com.lochan.omtracker.core.SettingsStore
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+enum class CaptureMode(val label: String) {
+    PANO("PANO"),
+    PHOTO("PHOTO"),
+    VIDEO("VIDEO"),
+    DYNAMIC_ZOOM("DYNAMICZOOM"),
+    TIMELAPSE("TIMELAPSE"),
+    HYPERLAPSE("HYPERLAPSE"),
+    MOTIONLAPSE("MOTIONLAPSE");
+
+    val isPhoto: Boolean get() = this == PHOTO || this == PANO
+    val isLapse: Boolean get() = this == TIMELAPSE || this == HYPERLAPSE || this == MOTIONLAPSE
+}
+
+data class ManualControls(
+    val iso: Int? = null,
+    val shutterNs: Long? = null,
+    val focusDiopters: Float? = null,
+    val awbMode: Int = CaptureRequest.CONTROL_AWB_MODE_AUTO,
+)
+
+data class ManualCaps(val isoMin: Int, val isoMax: Int, val expMinNs: Long, val expMaxNs: Long, val minFocusDiopters: Float)
+
+data class CameraUiState(
+    val bound: Boolean = false,
+    val error: String? = null,
+    val recording: Boolean = false,
+    val lapse: Boolean = false,
+    val recordStartMs: Long = 0,
+    val recordedMs: Long = 0,
+    val audioLevel: Float = 0f,
+    val lastMedia: Uri? = null,
+    val zoom: Float = 1f,
+    val minZoom: Float = 1f,
+    val maxZoom: Float = 1f,
+    val videoLabel: String = "",
+    val evIndex: Int = 0,
+    val evMin: Int = 0,
+    val evMax: Int = 0,
+    val evStep: Float = 0f,
+    val manual: ManualControls = ManualControls(),
+    val caps: ManualCaps? = null,
+)
+
+/** Owns CameraX: binds the right use cases per mode, records, takes photos, exposes zoom/focus/pro controls. */
+@androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+class CameraEngine(private val context: Context, private val settings: SettingsStore) {
+    val processor = FrameProcessor()
+    private val effect = TrackingEffect(processor)
+    private val mainExecutor = ContextCompat.getMainExecutor(context)
+    private var provider: ProcessCameraProvider? = null
+    private var camera: Camera? = null
+    private var preview: Preview? = null
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var imageCapture: ImageCapture? = null
+    private var recording: Recording? = null
+    private var lapseEncoder: LapseEncoder? = null
+    private var zoomLive: LiveData<ZoomState>? = null
+    private val zoomObserver = Observer<ZoomState> { z ->
+        zoomRatio = z.zoomRatio
+        state.update { it.copy(zoom = z.zoomRatio, minZoom = z.minZoomRatio, maxZoom = z.maxZoomRatio) }
+    }
+
+    val state = MutableStateFlow(CameraUiState())
+    var lensFacing = CameraSelector.LENS_FACING_BACK
+        private set
+    var mode = CaptureMode.VIDEO
+        private set
+    @Volatile var displayRotation = Surface.ROTATION_90
+        private set
+    @Volatile private var tanHalfLongBase = 0.62f
+    @Volatile private var zoomRatio = 1f
+    private var sensorOrientation = 90
+
+    // ---------------------------------------------------------------- binding
+
+    fun bind(owner: LifecycleOwner, previewView: PreviewView, mode: CaptureMode, lensFacing: Int) {
+        val future = ProcessCameraProvider.getInstance(context)
+        future.addListener({
+            try {
+                provider = future.get()
+                doBind(owner, previewView, mode, lensFacing)
+            } catch (t: Throwable) {
+                AppLog.e(TAG, "Camera bind failed", t)
+                state.update { it.copy(bound = false, error = "Camera error: ${t.message}") }
+            }
+        }, mainExecutor)
+    }
+
+    private fun doBind(owner: LifecycleOwner, previewView: PreviewView, mode: CaptureMode, lensFacing: Int) {
+        val p = provider ?: return
+        if (recording != null || lapseEncoder != null) stopRecording()
+        this.mode = mode
+        this.lensFacing = lensFacing
+        zoomLive?.removeObserver(zoomObserver)
+        p.unbindAll()
+        preview = null
+        videoCapture = null
+        imageCapture = null
+
+        val cfg = settings.value
+        val rot = displayRotation
+        val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+        if (!p.hasCamera(selector)) {
+            state.update { it.copy(bound = false, error = "No camera for this lens") }
+            return
+        }
+        val isVideo = mode == CaptureMode.VIDEO || mode == CaptureMode.DYNAMIC_ZOOM
+        var fps = if (isVideo) cfg.video.fps else 30
+        if (fps != 30 && !supportsFps(p, selector, fps)) {
+            AppLog.w(TAG, "$fps fps not supported here, using 30")
+            fps = 30
+        }
+
+        val group = UseCaseGroup.Builder()
+        val pv = when {
+            mode.isPhoto -> buildPreview(AspectRatio.RATIO_4_3, null, rot, 30)
+            mode.isLapse -> buildPreview(AspectRatio.RATIO_16_9, Size(3840, 2160), rot, 30)
+            else -> buildPreview(AspectRatio.RATIO_16_9, null, rot, fps)
+        }
+        group.addUseCase(pv)
+        when {
+            mode.isPhoto -> {
+                val ic = ImageCapture.Builder()
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    .setResolutionSelector(ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY).build())
+                    .setTargetRotation(rot)
+                    .build()
+                imageCapture = ic
+                group.addUseCase(ic)
+            }
+            mode.isLapse -> Unit
+            else -> {
+                val vc = buildVideo(cfg, rot, fps)
+                videoCapture = vc
+                group.addUseCase(vc)
+            }
+        }
+        group.addEffect(effect)
+        pv.setSurfaceProvider(previewView.surfaceProvider)
+        preview = pv
+
+        val cam = p.bindToLifecycle(owner, selector, group.build())
+        camera = cam
+        readCharacteristics(cam)
+        zoomLive = cam.cameraInfo.zoomState.also { it.observe(owner, zoomObserver) }
+        val ex = cam.cameraInfo.exposureState
+        updateUprightRotation()
+        state.update {
+            it.copy(
+                bound = true,
+                error = null,
+                videoLabel = describe(cfg, mode, fps),
+                evIndex = ex.exposureCompensationIndex,
+                evMin = ex.exposureCompensationRange.lower,
+                evMax = ex.exposureCompensationRange.upper,
+                evStep = ex.exposureCompensationStep.toFloat(),
+                caps = readCaps(cam),
+            )
+        }
+        applyManual(state.value.manual)
+        AppLog.i(TAG, "Bound $mode, lens=$lensFacing, rotation=$rot, fps=$fps")
+    }
+
+    private fun buildPreview(ratio: Int, size: Size?, rot: Int, fps: Int): Preview {
+        val rs = ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy(ratio, AspectRatioStrategy.FALLBACK_RULE_AUTO))
+        if (size != null) rs.setResolutionStrategy(ResolutionStrategy(size, ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
+        val b = Preview.Builder().setResolutionSelector(rs.build()).setTargetRotation(rot)
+        b.setPreviewStabilizationEnabled(false)
+        if (fps != 30) Camera2Interop.Extender(b).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
+        return b.build()
+    }
+
+    private fun buildVideo(cfg: AppSettings, rot: Int, fps: Int): VideoCapture<Recorder> {
+        val quality = if (cfg.video.uhd) Quality.UHD else Quality.FHD
+        val qs = QualitySelector.from(quality, FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD))
+        val rb = Recorder.Builder().setQualitySelector(qs)
+        if (cfg.highBitrate) rb.setTargetVideoEncodingBitRate(if (cfg.video.uhd) 80_000_000 else if (fps == 60) 40_000_000 else 24_000_000)
+        val vb = VideoCapture.Builder(rb.build()).setTargetRotation(rot).setVideoStabilizationEnabled(false)
+        if (fps != 30) Camera2Interop.Extender(vb).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
+        return vb.build()
+    }
+
+    private fun supportsFps(p: ProcessCameraProvider, selector: CameraSelector, fps: Int): Boolean = try {
+        val info = selector.filter(p.availableCameraInfos).firstOrNull()
+        val ranges = info?.let { Camera2CameraInfo.from(it).getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) }
+        ranges?.any { it.lower == fps && it.upper == fps } == true
+    } catch (t: Throwable) {
+        false
+    }
+
+    private fun describe(cfg: AppSettings, mode: CaptureMode, fps: Int): String = when {
+        mode.isPhoto -> "Photo 4:3"
+        mode.isLapse -> "Lapse ≤4K"
+        else -> (if (cfg.video.uhd) "4K" else "1080p") + " $fps"
+    }
+
+    private fun readCharacteristics(cam: Camera) {
+        val c2 = Camera2CameraInfo.from(cam.cameraInfo)
+        sensorOrientation = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val focal = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        val phys = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        if (focal != null && phys != null && focal > 0f) tanHalfLongBase = maxOf(phys.width, phys.height) / (2f * focal)
+    }
+
+    private fun readCaps(cam: Camera): ManualCaps? = try {
+        val c2 = Camera2CameraInfo.from(cam.cameraInfo)
+        val iso = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val exp = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val focus = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        if (iso != null && exp != null) ManualCaps(iso.lower, iso.upper, exp.lower, exp.upper, focus) else null
+    } catch (t: Throwable) {
+        null
+    }
+
+    // ---------------------------------------------------------------- orientation & optics
+
+    fun setDisplayRotation(rotation: Int) {
+        displayRotation = rotation
+        preview?.targetRotation = rotation
+        videoCapture?.targetRotation = rotation
+        imageCapture?.targetRotation = rotation
+        updateUprightRotation()
+    }
+
+    fun updateUprightRotation() {
+        val deg = when (displayRotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        val base = if (lensFacing == CameraSelector.LENS_FACING_FRONT) (sensorOrientation + deg) % 360 else (sensorOrientation - deg + 360) % 360
+        processor.uprightRotation = (base + settings.value.analysisRotationOffset) % 360
+    }
+
+    /** tan(half of the field of view) along the long side of the frame, at the current zoom. */
+    fun tanHalfLong(): Float = tanHalfLongBase / zoomRatio.coerceAtLeast(0.3f)
+
+    fun currentZoom(): Float = zoomRatio
+
+    fun setZoom(ratio: Float) {
+        val s = state.value
+        val r = if (s.maxZoom > s.minZoom) ratio.coerceIn(s.minZoom, s.maxZoom) else ratio
+        camera?.cameraControl?.setZoomRatio(r)
+    }
+
+    fun zoomBy(factor: Float) = setZoom(zoomRatio * factor)
+
+    fun focusAt(previewView: PreviewView, x: Float, y: Float, lock: Boolean) {
+        val cam = camera ?: return
+        val pt = previewView.meteringPointFactory.createPoint(x, y)
+        val b = FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+        if (lock) b.disableAutoCancel() else b.setAutoCancelDuration(4, TimeUnit.SECONDS)
+        cam.cameraControl.startFocusAndMetering(b.build())
+    }
+
+    fun setEv(index: Int) {
+        camera?.cameraControl?.setExposureCompensationIndex(index)
+        state.update { it.copy(evIndex = index) }
+    }
+
+    fun applyManual(m: ManualControls) {
+        state.update { it.copy(manual = m) }
+        val cam = camera ?: return
+        val effect = settings.value.colorEffect
+        val b = CaptureRequestOptions.Builder()
+        if (m.iso != null || m.shutterNs != null) {
+            b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, m.iso ?: 200)
+            b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, m.shutterNs ?: 16_666_667L)
+        }
+        if (m.focusDiopters != null) {
+            b.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, m.focusDiopters)
+        }
+        if (m.awbMode != CaptureRequest.CONTROL_AWB_MODE_AUTO) b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, m.awbMode)
+        if (effect != 0) b.setCaptureRequestOption(CaptureRequest.CONTROL_EFFECT_MODE, effect)
+        Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(b.build())
+    }
+
+    // ---------------------------------------------------------------- capture
+
+    private fun stamp() = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+
+    @SuppressLint("MissingPermission")
+    fun startVideo(): Boolean {
+        val vc = videoCapture ?: return false
+        if (recording != null) return true
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "OMT_${stamp()}.mp4")
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/OMTracker")
+        }
+        val opts = MediaStoreOutputOptions.Builder(context.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+            .setContentValues(values).build()
+        var pending = vc.output.prepareRecording(context, opts)
+        val micOk = ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (settings.value.audio && micOk) pending = pending.withAudioEnabled()
+        recording = pending.start(mainExecutor) { e ->
+            when (e) {
+                is VideoRecordEvent.Start -> {
+                    state.update { it.copy(recording = true, lapse = false, recordStartMs = android.os.SystemClock.elapsedRealtime(), recordedMs = 0) }
+                    AppLog.i(TAG, "Recording started")
+                }
+                is VideoRecordEvent.Status -> {
+                    val stats = e.recordingStats
+                    state.update { it.copy(recordedMs = stats.recordedDurationNanos / 1_000_000, audioLevel = stats.audioStats.audioAmplitude.toFloat()) }
+                }
+                is VideoRecordEvent.Finalize -> {
+                    recording = null
+                    if (e.hasError()) AppLog.e(TAG, "Recording finished with error ${e.error}", e.cause)
+                    val uri = e.outputResults.outputUri.takeIf { it != Uri.EMPTY }
+                    state.update { it.copy(recording = false, lastMedia = uri ?: it.lastMedia) }
+                    AppLog.i(TAG, "Recording saved: $uri")
+                }
+                else -> Unit
+            }
+        }
+        return true
+    }
+
+    /** Starts a timelapse-style recording that keeps one frame every [intervalNs]. */
+    fun startLapse(intervalNs: Long): String? {
+        if (lapseEncoder != null) return null
+        val input = processor.inputSize
+        if (input.width == 0) return "Camera not ready yet"
+        val rot = processor.uprightRotation
+        val upright = if (rot % 180 == 90) Size(input.height, input.width) else input
+        val (w, h) = LapseEncoder.encodableSize(upright.width and 1.inv(), upright.height and 1.inv())
+        val bitrate = if (w * h >= 3840 * 2160) 50_000_000 else 20_000_000
+        val enc = try { LapseEncoder(context, w, h, bitrate) } catch (t: Throwable) {
+            AppLog.e(TAG, "Could not start the timelapse encoder", t)
+            return "Could not start recording: ${t.message}"
+        }
+        lapseEncoder = enc
+        processor.startLapse(enc, intervalNs, rot)
+        state.update { it.copy(recording = true, lapse = true, recordStartMs = android.os.SystemClock.elapsedRealtime(), recordedMs = 0) }
+        AppLog.i(TAG, "Lapse started ${w}x$h, one frame every ${intervalNs / 1_000_000} ms")
+        return null
+    }
+
+    fun stopRecording() {
+        recording?.stop()
+        val enc = lapseEncoder
+        if (enc != null) {
+            lapseEncoder = null
+            processor.stopLapse { e ->
+                (e ?: enc).stop { uri ->
+                    state.update { it.copy(recording = false, lapse = false, lastMedia = uri ?: it.lastMedia) }
+                }
+            }
+        }
+    }
+
+    fun takePhoto(relativePath: String = "Pictures/OMTracker", onDone: (Uri?) -> Unit = {}) {
+        val ic = imageCapture
+        if (ic == null) { onDone(null); return }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "OMT_${stamp()}.jpg")
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+        }
+        val opts = ImageCapture.OutputFileOptions.Builder(context.contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values).build()
+        ic.takePicture(opts, mainExecutor, object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                state.update { it.copy(lastMedia = output.savedUri ?: it.lastMedia) }
+                onDone(output.savedUri)
+            }
+
+            override fun onError(exception: ImageCaptureException) {
+                AppLog.e(TAG, "Photo failed", exception)
+                onDone(null)
+            }
+        })
+    }
+
+    // ---------------------------------------------------------------- diagnostics
+
+    fun report(): String {
+        val cam = camera ?: return "Camera not bound"
+        return try {
+            val c2 = Camera2CameraInfo.from(cam.cameraInfo)
+            val level = when (c2.getCameraCharacteristic(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
+                else -> "unknown"
+            }
+            val fps = c2.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.joinToString()
+            val vstab = c2.getCameraCharacteristic(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.joinToString()
+            val ois = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.joinToString()
+            val focal = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.joinToString()
+            val phys = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val tsSource = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+            val qualities = try {
+                Recorder.getVideoCapabilities(cam.cameraInfo).getSupportedQualities(DynamicRange.SDR).joinToString()
+            } catch (t: Throwable) { "?" }
+            buildString {
+                appendLine("Camera id: ${c2.cameraId}, lens facing: $lensFacing, mode: $mode")
+                appendLine("Hardware level: $level")
+                appendLine("Sensor orientation: $sensorOrientation, display rotation: $displayRotation, upright rotation: ${processor.uprightRotation}")
+                appendLine("Effect input: ${processor.inputSize}, frames: ${processor.frameCount}")
+                appendLine("Video qualities: $qualities")
+                appendLine("AE fps ranges: $fps")
+                appendLine("Video stabilization modes: $vstab (0 = off)")
+                appendLine("OIS modes: $ois")
+                appendLine("Focal lengths: $focal mm, sensor: $phys mm, tan(half long FOV): ${"%.3f".format(tanHalfLongBase)}")
+                appendLine("Timestamp source: $tsSource (0 = unknown, 1 = realtime)")
+                appendLine("Zoom: $zoomRatio")
+            }
+        } catch (t: Throwable) {
+            "Camera report failed: ${t.message}"
+        }
+    }
+
+    fun release() {
+        try { stopRecording() } catch (_: Throwable) {}
+        try { provider?.unbindAll() } catch (_: Throwable) {}
+        processor.release()
+    }
+
+    companion object {
+        private const val TAG = "Camera"
+    }
+}

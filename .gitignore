@@ -1,0 +1,14 @@
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
+# Downloaded at build time by the downloadModels task
+app/src/main/assets/models/efficientdet_lite0.tflite
+app/src/main/assets/models/blaze_face_short_range.tflite
+app/src/main/assets/models/gesture_recognizer.task

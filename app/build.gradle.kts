@@ -1,0 +1,121 @@
+import java.io.File
+import java.net.URI
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+android {
+    namespace = "com.lochan.omtracker"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "com.lochan.omtracker"
+        minSdk = 29
+        targetSdk = 35
+        versionCode = 1
+        versionName = "0.1.0"
+        ndk { abiFilters += listOf("arm64-v8a") }
+    }
+
+    // A fixed debug key, so every GitHub build can install over the previous one.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    androidResources { noCompress.addAll(listOf("tflite", "task", "onnx")) }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            pickFirsts += "**/libc++_shared.so"
+        }
+    }
+
+    testOptions { unitTests.isReturnDefaultValues = true }
+}
+
+dependencies {
+    val camerax = "1.4.1"
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core")
+
+    implementation("androidx.camera:camera-core:$camerax")
+    implementation("androidx.camera:camera-camera2:$camerax")
+    implementation("androidx.camera:camera-lifecycle:$camerax")
+    implementation("androidx.camera:camera-video:$camerax")
+    implementation("androidx.camera:camera-view:$camerax")
+
+    implementation("com.google.mediapipe:tasks-vision:0.10.14")
+    implementation("org.opencv:opencv:4.10.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    testImplementation("junit:junit:4.13.2")
+}
+
+// MediaPipe models are downloaded at build time (Google's storage isn't mirrored in the repo).
+// The NanoTrack models are small and live in the repo already.
+val mediapipeModels = mapOf(
+    "efficientdet_lite0.tflite" to
+        "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/latest/efficientdet_lite0.tflite",
+    "blaze_face_short_range.tflite" to
+        "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite",
+    "gesture_recognizer.task" to
+        "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/latest/gesture_recognizer.task",
+)
+
+val downloadModels = tasks.register("downloadModels") {
+    val dir = file("src/main/assets/models")
+    doLast {
+        dir.mkdirs()
+        val strict = System.getenv("CI") == "true"
+        mediapipeModels.forEach { (name, url) ->
+            val target = File(dir, name)
+            if (target.exists() && target.length() > 0) return@forEach
+            try {
+                logger.lifecycle("Downloading model $name")
+                URI(url).toURL().openStream().use { input -> target.outputStream().use { input.copyTo(it) } }
+            } catch (e: Exception) {
+                target.delete()
+                if (strict) throw GradleException("Could not download $name from $url", e)
+                logger.warn("Could not download $name ($e). Tracking stays off until it is in app/src/main/assets/models/.")
+            }
+        }
+    }
+}
+
+tasks.named("preBuild") { dependsOn(downloadModels) }

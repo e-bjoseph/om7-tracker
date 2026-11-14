@@ -1,0 +1,163 @@
+package com.lochan.omtracker.core
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONObject
+
+enum class VideoPreset(val label: String, val uhd: Boolean, val fps: Int) {
+    UHD30("4K 30", true, 30),
+    FHD30("1080p 30", false, 30),
+    FHD60("1080p 60", false, 60),
+}
+
+/** Control-loop presets: gain (deg/s per deg of error), damping, top speed (deg/s), acceleration (deg/s²). */
+enum class TrackSpeed(val label: String, val kp: Float, val kd: Float, val maxDps: Float, val accel: Float) {
+    SLOW("Slow", 1.6f, 0.10f, 45f, 70f),
+    NORMAL("Normal", 2.6f, 0.15f, 90f, 160f),
+    FAST("Fast", 3.6f, 0.20f, 120f, 320f),
+}
+
+enum class SubjectType(val label: String) {
+    PERSON("Person"),
+    FACE("Face"),
+    PET("Pet"),
+    OBJECT("Tapped object"),
+}
+
+data class AppSettings(
+    // Video
+    val video: VideoPreset = VideoPreset.UHD30,
+    val highBitrate: Boolean = false,
+    val audio: Boolean = true,
+    val countdownS: Int = 0,
+    val colorEffect: Int = 0,
+    // Display
+    val grid: Boolean = true,
+    val histogram: Boolean = false,
+    val showDetections: Boolean = true,
+    val showTrackerView: Boolean = false,
+    // Tracking
+    val trackSpeed: TrackSpeed = TrackSpeed.NORMAL,
+    val subject: SubjectType = SubjectType.PERSON,
+    val deadzoneDeg: Float = 2.5f,
+    val trackTilt: Boolean = true,
+    val framingX: Float = 0.5f,
+    val framingY: Float = 0.42f,
+    val latencyFactor: Float = 0.8f,
+    val gpuDelegate: Boolean = true,
+    val gestures: Boolean = false,
+    val gestureRecord: Boolean = true,
+    // Gimbal
+    val invertPan: Boolean = false,
+    val invertTilt: Boolean = false,
+    val maxSpeedDps: Float = 120f,
+    val joystickSpeedDps: Float = 40f,
+    val volumeKeyShutter: Boolean = true,
+    val lastDevice: String? = null,
+    val panMotorSign: Int = 0,
+    val tiltMotorSign: Int = 0,
+    val analysisRotationOffset: Int = 0,
+    // Lapse & pano
+    val lapseIntervalS: Float = 1f,
+    val hyperlapseFactor: Int = 10,
+    val motionAngleDeg: Float = 90f,
+    val motionDurationMin: Float = 2f,
+    val motionDirection: Int = 1,
+    val panoAngleDeg: Float = 180f,
+    val panoShots: Int = 7,
+    // Teleprompter
+    val teleprompter: Boolean = false,
+    val teleprompterText: String = "Type or paste your script in Settings → Teleprompter.",
+    val teleprompterSpeed: Float = 1f,
+)
+
+class SettingsStore(context: Context) {
+    private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    private val _flow = MutableStateFlow(load())
+    val flow: StateFlow<AppSettings> = _flow
+    val value: AppSettings get() = _flow.value
+
+    @Synchronized
+    fun update(block: (AppSettings) -> AppSettings) {
+        val next = block(_flow.value)
+        if (next == _flow.value) return
+        _flow.value = next
+        prefs.edit().putString("json", toJson(next).toString()).apply()
+    }
+
+    private fun load(): AppSettings = try {
+        prefs.getString("json", null)?.let { fromJson(JSONObject(it)) } ?: AppSettings()
+    } catch (e: Exception) {
+        AppLog.w("Settings", "Could not read settings, using defaults", e)
+        AppSettings()
+    }
+
+    private fun toJson(s: AppSettings) = JSONObject().apply {
+        put("video", s.video.name); put("highBitrate", s.highBitrate); put("audio", s.audio)
+        put("countdownS", s.countdownS); put("colorEffect", s.colorEffect)
+        put("grid", s.grid); put("histogram", s.histogram); put("showDetections", s.showDetections)
+        put("showTrackerView", s.showTrackerView)
+        put("trackSpeed", s.trackSpeed.name); put("subject", s.subject.name); put("deadzoneDeg", s.deadzoneDeg.toDouble())
+        put("trackTilt", s.trackTilt); put("framingX", s.framingX.toDouble()); put("framingY", s.framingY.toDouble())
+        put("latencyFactor", s.latencyFactor.toDouble()); put("gpuDelegate", s.gpuDelegate)
+        put("gestures", s.gestures); put("gestureRecord", s.gestureRecord)
+        put("invertPan", s.invertPan); put("invertTilt", s.invertTilt); put("maxSpeedDps", s.maxSpeedDps.toDouble())
+        put("joystickSpeedDps", s.joystickSpeedDps.toDouble()); put("volumeKeyShutter", s.volumeKeyShutter)
+        put("lastDevice", s.lastDevice ?: JSONObject.NULL); put("panMotorSign", s.panMotorSign)
+        put("tiltMotorSign", s.tiltMotorSign); put("analysisRotationOffset", s.analysisRotationOffset)
+        put("lapseIntervalS", s.lapseIntervalS.toDouble()); put("hyperlapseFactor", s.hyperlapseFactor)
+        put("motionAngleDeg", s.motionAngleDeg.toDouble()); put("motionDurationMin", s.motionDurationMin.toDouble())
+        put("motionDirection", s.motionDirection); put("panoAngleDeg", s.panoAngleDeg.toDouble()); put("panoShots", s.panoShots)
+        put("teleprompter", s.teleprompter); put("teleprompterText", s.teleprompterText)
+        put("teleprompterSpeed", s.teleprompterSpeed.toDouble())
+    }
+
+    private fun fromJson(j: JSONObject): AppSettings {
+        val d = AppSettings()
+        fun f(key: String, def: Float) = j.optDouble(key, def.toDouble()).toFloat()
+        return AppSettings(
+            video = enumOr(j.optString("video"), d.video),
+            highBitrate = j.optBoolean("highBitrate", d.highBitrate),
+            audio = j.optBoolean("audio", d.audio),
+            countdownS = j.optInt("countdownS", d.countdownS),
+            colorEffect = j.optInt("colorEffect", d.colorEffect),
+            grid = j.optBoolean("grid", d.grid),
+            histogram = j.optBoolean("histogram", d.histogram),
+            showDetections = j.optBoolean("showDetections", d.showDetections),
+            showTrackerView = j.optBoolean("showTrackerView", d.showTrackerView),
+            trackSpeed = enumOr(j.optString("trackSpeed"), d.trackSpeed),
+            subject = enumOr(j.optString("subject"), d.subject),
+            deadzoneDeg = f("deadzoneDeg", d.deadzoneDeg),
+            trackTilt = j.optBoolean("trackTilt", d.trackTilt),
+            framingX = f("framingX", d.framingX),
+            framingY = f("framingY", d.framingY),
+            latencyFactor = f("latencyFactor", d.latencyFactor),
+            gpuDelegate = j.optBoolean("gpuDelegate", d.gpuDelegate),
+            gestures = j.optBoolean("gestures", d.gestures),
+            gestureRecord = j.optBoolean("gestureRecord", d.gestureRecord),
+            invertPan = j.optBoolean("invertPan", d.invertPan),
+            invertTilt = j.optBoolean("invertTilt", d.invertTilt),
+            maxSpeedDps = f("maxSpeedDps", d.maxSpeedDps),
+            joystickSpeedDps = f("joystickSpeedDps", d.joystickSpeedDps),
+            volumeKeyShutter = j.optBoolean("volumeKeyShutter", d.volumeKeyShutter),
+            lastDevice = if (j.has("lastDevice") && !j.isNull("lastDevice")) j.getString("lastDevice") else null,
+            panMotorSign = j.optInt("panMotorSign", d.panMotorSign),
+            tiltMotorSign = j.optInt("tiltMotorSign", d.tiltMotorSign),
+            analysisRotationOffset = j.optInt("analysisRotationOffset", d.analysisRotationOffset),
+            lapseIntervalS = f("lapseIntervalS", d.lapseIntervalS),
+            hyperlapseFactor = j.optInt("hyperlapseFactor", d.hyperlapseFactor),
+            motionAngleDeg = f("motionAngleDeg", d.motionAngleDeg),
+            motionDurationMin = f("motionDurationMin", d.motionDurationMin),
+            motionDirection = j.optInt("motionDirection", d.motionDirection),
+            panoAngleDeg = f("panoAngleDeg", d.panoAngleDeg),
+            panoShots = j.optInt("panoShots", d.panoShots),
+            teleprompter = j.optBoolean("teleprompter", d.teleprompter),
+            teleprompterText = j.optString("teleprompterText", d.teleprompterText),
+            teleprompterSpeed = f("teleprompterSpeed", d.teleprompterSpeed),
+        )
+    }
+
+    private inline fun <reified T : Enum<T>> enumOr(name: String?, def: T): T =
+        if (name.isNullOrEmpty()) def else runCatching { enumValueOf<T>(name) }.getOrDefault(def)
+}
