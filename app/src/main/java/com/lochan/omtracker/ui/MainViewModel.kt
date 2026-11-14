@@ -203,7 +203,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- camera
 
+    private var lastOwner: WeakReference<LifecycleOwner>? = null
+
     fun bindCamera(owner: LifecycleOwner, pv: PreviewView) {
+        lastOwner = WeakReference(owner)
         previewRef = WeakReference(pv)
         engine.meterSubject(null)
         gimbal.frontCamera = _ui.value.lensFacing == CameraSelector.LENS_FACING_FRONT
@@ -970,6 +973,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * way, and for quick pushes, with markers in the log (the slider seems to send short blips, not a steady
      * "held" state, so holding didn't zoom continuously).
      */
+    /** Tries to open the lenses the phone hides from apps (ids 2–4 on this phone), logs the result, rebinds. */
+    fun lensTest() {
+        if (engine.state.value.recording) { toast("Stop recording first"); return }
+        toast("Testing hidden lenses…")
+        AppLog.i("Lab", "Lens test start")
+        engine.probeHiddenLenses(listOf("2", "3", "4")) {
+            AppLog.i("Lab", "Lens test done")
+            toast("Lens test done, save the log")
+            _ui.update { it.copy(lensKey = null) }
+            _ui.update { it.copy(mode = it.mode) }
+            lastOwner?.get()?.let { o -> previewRef?.get()?.let { bindCamera(o, it) } }
+        }
+    }
+
     fun zoomSliderTest() {
         if (_ui.value.buttonSetup?.running == true) return
         if (!link.isReady) { toast("Connect the gimbal first"); return }

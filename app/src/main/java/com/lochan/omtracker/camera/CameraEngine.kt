@@ -236,6 +236,7 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         val b = Preview.Builder().setResolutionSelector(rs.build()).setTargetRotation(rot)
         b.setPreviewStabilizationEnabled(false)
         if (lockFps != null) Camera2Interop.Extender(b).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(lockFps, lockFps))
+        sharp(Camera2Interop.Extender(b))
         return b.build()
     }
 
@@ -246,7 +247,44 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         if (cfg.highBitrate) rb.setTargetVideoEncodingBitRate(if (cfg.video.uhd) 80_000_000 else if (fps == 60) 40_000_000 else 24_000_000)
         val vb = VideoCapture.Builder(rb.build()).setTargetRotation(rot).setVideoStabilizationEnabled(false)
         if (lockFps != null) Camera2Interop.Extender(vb).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(lockFps, lockFps))
+        sharp(Camera2Interop.Extender(vb))
         return vb.build()
+    }
+
+    /** Best-quality sharpening and noise cleanup, and optical stabilisation (fine on a gimbal: it only damps shake). */
+    private fun <T> sharp(e: Camera2Interop.Extender<T>) {
+        e.setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
+        e.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+        e.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+        e.setCaptureRequestOption(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
+    }
+
+    /**
+     * Lens test: tries to open each hidden camera id directly (Camera2, one at a time, with our camera paused)
+     * and logs whether the phone allows it. [done] runs on the main thread afterwards so the caller can rebind.
+     */
+    fun probeHiddenLenses(ids: List<String>, done: () -> Unit) {
+        provider?.unbindAll()
+        val cm = context.getSystemService(CameraManager::class.java)
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        fun next(i: Int) {
+            if (i >= ids.size) { done(); return }
+            val id = ids[i]
+            try {
+                cm.openCamera(id, object : android.hardware.camera2.CameraDevice.StateCallback() {
+                    override fun onOpened(d: android.hardware.camera2.CameraDevice) {
+                        AppLog.i(TAG, "Lens test: camera $id OPENS"); d.close(); handler.postDelayed({ next(i + 1) }, 300)
+                    }
+                    override fun onDisconnected(d: android.hardware.camera2.CameraDevice) { d.close() }
+                    override fun onError(d: android.hardware.camera2.CameraDevice, e: Int) {
+                        AppLog.i(TAG, "Lens test: camera $id refused (error $e)"); d.close(); handler.postDelayed({ next(i + 1) }, 300)
+                    }
+                }, handler)
+            } catch (t: Throwable) {
+                AppLog.i(TAG, "Lens test: camera $id blocked (${t.javaClass.simpleName}: ${t.message})"); handler.post { next(i + 1) }
+            }
+        }
+        next(0)
     }
 
     private fun supportsFps(p: ProcessCameraProvider, selector: CameraSelector, fps: Int): Boolean = try {
