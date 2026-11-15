@@ -18,7 +18,7 @@ import java.nio.channels.FileChannel
  * (else 4 CPU threads). Much better than EfficientDet-Lite0 at small and unusual objects. The tracker image is
  * letterboxed into the square input; output is [1, 84, N] (box centre/size, then 80 class scores).
  */
-class YoloDetector private constructor(private val interp: Interpreter, private val gpu: GpuDelegate?, val size: Int) {
+class YoloDetector private constructor(private val interp: Interpreter, private val gpu: GpuDelegate?, val size: Int, private val nchw: Boolean) {
     val onGpu: Boolean get() = gpu != null
     private val input = ByteBuffer.allocateDirect(size * size * 3 * 4).order(ByteOrder.nativeOrder())
     private val pixels = IntArray(size * size)
@@ -41,10 +41,14 @@ class YoloDetector private constructor(private val interp: Interpreter, private 
         canvas.drawBitmap(bmp, null, android.graphics.RectF(ox, oy, ox + w, oy + h), paint)
         square.getPixels(pixels, 0, size, 0, 0, size, size)
         input.rewind()
-        for (p in pixels) {
-            input.putFloat(((p shr 16) and 0xFF) / 255f)
-            input.putFloat(((p shr 8) and 0xFF) / 255f)
-            input.putFloat((p and 0xFF) / 255f)
+        if (nchw) {
+            for (sh in intArrayOf(16, 8, 0)) for (p in pixels) input.putFloat(((p shr sh) and 0xFF) / 255f)
+        } else {
+            for (p in pixels) {
+                input.putFloat(((p shr 16) and 0xFF) / 255f)
+                input.putFloat(((p shr 8) and 0xFF) / 255f)
+                input.putFloat((p and 0xFF) / 255f)
+            }
         }
         input.rewind()
         interp.run(input, out)
@@ -83,7 +87,7 @@ class YoloDetector private constructor(private val interp: Interpreter, private 
     }
 
     companion object {
-        const val MODEL = "yolo11n_float16.tflite"
+        const val MODEL = "yolo11n_float16.tflite" // name kept; the CI export is now LiteRT w8a32
 
         fun load(context: Context): YoloDetector? {
             val fd = try { context.assets.openFd("models/$MODEL") } catch (t: Throwable) { return null }
@@ -96,7 +100,7 @@ class YoloDetector private constructor(private val interp: Interpreter, private 
             if (gpu != null) {
                 try {
                     val i = Interpreter(buf, Interpreter.Options().addDelegate(gpu))
-                    return YoloDetector(i, gpu, i.getInputTensor(0).shape()[1])
+                    return make(i, gpu)
                 } catch (t: Throwable) {
                     AppLog.w("Detect", "YOLO on GPU failed, using CPU: ${t.message}")
                     gpu.close()
@@ -104,11 +108,20 @@ class YoloDetector private constructor(private val interp: Interpreter, private 
             }
             return try {
                 val i = Interpreter(buf, Interpreter.Options().setNumThreads(4).setUseXNNPACK(true))
-                YoloDetector(i, null, i.getInputTensor(0).shape()[1])
+                make(i, null)
             } catch (t: Throwable) {
                 AppLog.e("Detect", "YOLO didn't load", t)
                 null
             }
+        }
+
+        /** Input is [1, 3, S, S] (channels first, as the LiteRT export gives) or [1, S, S, 3]. */
+        private fun make(i: Interpreter, gpu: GpuDelegate?): YoloDetector {
+            val sh = i.getInputTensor(0).shape()
+            val nchw = sh[1] == 3
+            val y = YoloDetector(i, gpu, if (nchw) sh[2] else sh[1], nchw)
+            AppLog.i("Detect", "YOLO input ${sh.joinToString("x")}, output ${i.getOutputTensor(0).shape().joinToString("x")}, ${if (gpu != null) "GPU" else "CPU"}")
+            return y
         }
 
         /** Per-class non-maximum suppression, best first. */
