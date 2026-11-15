@@ -323,7 +323,9 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         val n = nano?.takeIf { it.isActive } ?: return
         val (nb, score) = n.update(bmp) ?: return
         // While someone overlaps the subject (or we're checking who it is), NanoTrack may be on the wrong person.
-        if (score < 0.35f || tNs < contestUntilNs || verifyPending) return
+        // Objects don't swap places with look-alikes the way people do: a confident NanoTrack keeps them through an overlap.
+        val solid = (kind == Kind.OBJECT || kind == Kind.PET) && score >= 0.55f
+        if (score < 0.35f || ((tNs < contestUntilNs || verifyPending) && !solid)) return
         val o = Obs(toWorld(nb, head, thX, thY), nb, score, t.label, tNs)
         t.correct(o, TrackManager.trackerNoise(o.box), 0.03f) // NanoTrack moves the box; the detector sizes it
         lastNanoNs = tNs
@@ -334,6 +336,8 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         // NanoTrack follows a face well even when the face detector misses it (turned head, blur).
         val confirm = when {
             chosenLabel == "object" -> 2_000_000_000L
+            // Objects: the detector often misses them for a moment (hand in front, odd angle); NanoTrack carries them.
+            kind == Kind.OBJECT || kind == Kind.PET -> 4_000_000_000L
             kind == Kind.FACE -> 2_000_000_000L
             else -> 1_500_000_000L
         }
@@ -457,7 +461,9 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         Kind.PERSON -> r.objects?.filter { it.label == "person" }
         Kind.FACE -> r.faces
         Kind.PET -> r.objects?.filter { it.label in PETS }
-        Kind.OBJECT -> r.objects
+        // Only things of the same kind can be mixed up with a tracked object: a hand or the person holding it
+        // passing in front isn't a rival (that used to stop NanoTrack and drop the object for a moment).
+        Kind.OBJECT -> r.objects?.let { o -> if (chosenLabel == "object") o else o.filter { it.label == chosenLabel } }
     }
 
     private fun rememberDisplay(r: Result) {
