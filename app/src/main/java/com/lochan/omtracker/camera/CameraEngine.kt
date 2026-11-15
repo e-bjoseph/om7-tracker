@@ -817,6 +817,7 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         d.tanHalfLong?.let { tanHalfLongBase = it }
         zoomRatio = 1f
         updateUprightRotation()
+        processor.mirrorPreview = lens.facing == CameraSelector.LENS_FACING_FRONT
         directPreview?.let { (sf, w, h) -> processor.setDirectPreview(sf, w, h) }
         d.open()
         val cfg = settings.value

@@ -90,6 +90,9 @@ class FrameProcessor : SurfaceProcessor {
     private var directW = 0
     private var directH = 0
 
+    /** Selfie: show the on-screen preview as a mirror, as phone cameras do (recordings stay unmirrored). */
+    @Volatile var mirrorPreview = false
+
     fun setDirectPreview(surface: Surface?, w: Int, h: Int) = handler.post {
         if (directEs != EGL14.EGL_NO_SURFACE) { egl?.releaseSurface(directEs); directEs = EGL14.EGL_NO_SURFACE }
         directWin = surface
@@ -149,11 +152,11 @@ class FrameProcessor : SurfaceProcessor {
     private fun drawDirect(e: EglCore, inp: Input) {
         val win = directWin ?: return
         if (directEs == EGL14.EGL_NO_SURFACE) directEs = e.createWindowSurface(win)
-        drawUpright(e, inp, directEs, directW, directH)
+        drawUpright(e, inp, directEs, directW, directH, mirrorPreview)
     }
 
     /** The whole upright picture without stretching: fit inside [w]×[h], centred, black bars. */
-    private fun drawUpright(e: EglCore, inp: Input, es: EGLSurface, directW: Int, directH: Int) {
+    private fun drawUpright(e: EglCore, inp: Input, es: EGLSurface, directW: Int, directH: Int, mirror: Boolean = false) {
         e.makeCurrent(es)
         val sz = inp.size
         val uw = (if (uprightRotation % 180 == 90) sz.height else sz.width).toFloat()
@@ -164,7 +167,8 @@ class FrameProcessor : SurfaceProcessor {
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glViewport((directW - vw) / 2, (directH - vh) / 2, vw, vh)
-        uprightProgram?.draw(inp.texture, texMatrix, TexMath.uprightToTexInput(uprightRotation, texMatrix), flipY = false)
+        val m = TexMath.uprightToTexInput(uprightRotation, texMatrix)
+        uprightProgram?.draw(inp.texture, texMatrix, if (mirror) TexMath.mul3(m, MIRROR_X) else m, flipY = false)
         e.swap(es)
     }
 
@@ -367,3 +371,6 @@ class FrameProcessor : SurfaceProcessor {
 /** CameraX effect wrapper: routes the preview stream through [FrameProcessor]. */
 class TrackingEffect(processor: FrameProcessor) :
     CameraEffect(CameraEffect.PREVIEW, processor.executor, processor, { t -> AppLog.e("Effect", "Camera effect error", t) })
+
+/** Upright (u, v) → (1 − u, v), column-major 3×3: mirrors the selfie preview. */
+private val MIRROR_X = floatArrayOf(-1f, 0f, 0f, 0f, 1f, 0f, 1f, 0f, 1f)
