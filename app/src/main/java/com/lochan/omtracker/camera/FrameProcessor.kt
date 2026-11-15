@@ -136,11 +136,25 @@ class FrameProcessor : SurfaceProcessor {
     private var streamW = 0
     private var streamH = 0
 
-    fun setStreamOutput(surface: Surface?, w: Int, h: Int) = handler.post {
-        if (streamEs != EGL14.EGL_NO_SURFACE) { egl?.releaseSurface(streamEs); streamEs = EGL14.EGL_NO_SURFACE }
-        streamWin = surface
-        streamW = w
-        streamH = h
+    /** Only draw the live-view stream while someone is watching (saves GPU work and heat). */
+    @Volatile var streamActive = false
+    private var streamCount = 0L
+
+    /**
+     * Sets (or with null, removes) the live-view surface. Waits until the GL thread has let go of the old one, so
+     * the caller can release it straight after (releasing it while it's being drawn into crashed the app).
+     */
+    fun setStreamOutput(surface: Surface?, w: Int, h: Int) {
+        val done = java.util.concurrent.CountDownLatch(1)
+        val posted = handler.post {
+            try {
+                if (streamEs != EGL14.EGL_NO_SURFACE) { egl?.releaseSurface(streamEs); streamEs = EGL14.EGL_NO_SURFACE }
+                streamWin = surface
+                streamW = w
+                streamH = h
+            } finally { done.countDown() }
+        }
+        if (posted && android.os.Looper.myLooper() != handler.looper) done.await(1, java.util.concurrent.TimeUnit.SECONDS)
     }
 
     private fun drawStream(e: EglCore, inp: Input) {
@@ -250,7 +264,8 @@ class FrameProcessor : SurfaceProcessor {
         if (directWin != null && outputs.isEmpty()) {
             try { drawDirect(e, inp) } catch (t: Throwable) { AppLog.w("GL", "Lens preview failed", t); directWin = null }
         }
-        if (streamWin != null) {
+        // Live view at 24 fps (every 5th camera frame skipped) and only while someone watches.
+        if (streamWin != null && streamActive && (streamCount++ % 5L) != 4L) {
             try { drawStream(e, inp) } catch (t: Throwable) { AppLog.w("GL", "Live view frame failed", t); streamWin = null }
         }
         val sink = analysisSink

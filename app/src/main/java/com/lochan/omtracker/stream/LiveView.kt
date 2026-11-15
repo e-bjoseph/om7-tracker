@@ -99,11 +99,18 @@ class LiveView(
 
     private var maxKbps = 4000
 
+    /** Safe from any thread; the heavy part runs on its own thread so the screen never waits on it. */
     fun stop() {
+        if (stopping) return
+        stopping = true
         try { server?.close() } catch (_: Throwable) {}
         server = null
+        processor.streamActive = false
+        // 1. The camera stops drawing into our surface (waits for the GL thread), 2. viewers close, 3. WebRTC goes.
         processor.setStreamOutput(null, 0, 0)
-        synchronized(peers) { peers.forEach { try { it.dispose() } catch (_: Throwable) {} }; peers.clear() }
+        val gone = synchronized(peers) { peers.toList().also { peers.clear() } } // closed outside the lock: closing calls back into countViewers
+        gone.forEach { try { it.close() } catch (_: Throwable) {}; try { it.dispose() } catch (_: Throwable) {} }
+        try { source?.capturerObserver?.onCapturerStopped() } catch (_: Throwable) {}
         try { helper?.stopListening() } catch (_: Throwable) {}
         try { track?.dispose() } catch (_: Throwable) {}
         try { source?.dispose() } catch (_: Throwable) {}
@@ -114,7 +121,10 @@ class LiveView(
         track = null; source = null; helper = null; surface = null; factory = null; egl = null
         if (_state.value.running) AppLog.i(TAG, "Live view stopped")
         _state.value = State()
+        stopping = false
     }
+
+    @Volatile private var stopping = false
 
     // ---------------------------------------------------------------- web joystick, with a dead-man stop
 
@@ -252,6 +262,7 @@ class LiveView(
 
     private fun countViewers() {
         val n = synchronized(peers) { peers.count { it.connectionState() == PeerConnection.PeerConnectionState.CONNECTED } }
+        processor.streamActive = n > 0
         _state.value = _state.value.copy(viewers = n)
     }
 

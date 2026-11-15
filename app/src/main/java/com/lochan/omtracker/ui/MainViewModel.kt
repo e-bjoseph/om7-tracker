@@ -169,7 +169,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             settings.flow.collect { s ->
                 if (s.liveView && !liveView.state.value.running) liveView.start(maxKbps = if (s.liveViewHd) 6000 else 3000, width = if (s.liveViewHd) 1080 else 720, height = if (s.liveViewHd) 1920 else 1280)
-                else if (!s.liveView && liveView.state.value.running) liveView.stop()
+                else if (!s.liveView && liveView.state.value.running) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { liveView.stop() }
             }
         }
         viewModelScope.launch {
