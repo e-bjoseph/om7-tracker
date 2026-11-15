@@ -126,11 +126,35 @@ class FrameProcessor : SurfaceProcessor {
     }
     private val directInputs = HashMap<Surface?, Input>()
 
+    // ---- Wi-Fi live view: the upright picture drawn into the stream encoder's surface, every frame
+
+    private var streamWin: Surface? = null
+    private var streamEs: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var streamW = 0
+    private var streamH = 0
+
+    fun setStreamOutput(surface: Surface?, w: Int, h: Int) = handler.post {
+        if (streamEs != EGL14.EGL_NO_SURFACE) { egl?.releaseSurface(streamEs); streamEs = EGL14.EGL_NO_SURFACE }
+        streamWin = surface
+        streamW = w
+        streamH = h
+    }
+
+    private fun drawStream(e: EglCore, inp: Input) {
+        val win = streamWin ?: return
+        if (streamEs == EGL14.EGL_NO_SURFACE) streamEs = e.createWindowSurface(win)
+        drawUpright(e, inp, streamEs, streamW, streamH)
+    }
+
     private fun drawDirect(e: EglCore, inp: Input) {
         val win = directWin ?: return
         if (directEs == EGL14.EGL_NO_SURFACE) directEs = e.createWindowSurface(win)
-        e.makeCurrent(directEs)
-        // Show the whole picture without stretching, like the main camera: fit inside, centred, black bars.
+        drawUpright(e, inp, directEs, directW, directH)
+    }
+
+    /** The whole upright picture without stretching: fit inside [w]×[h], centred, black bars. */
+    private fun drawUpright(e: EglCore, inp: Input, es: EGLSurface, directW: Int, directH: Int) {
+        e.makeCurrent(es)
         val sz = inp.size
         val uw = (if (uprightRotation % 180 == 90) sz.height else sz.width).toFloat()
         val uh = (if (uprightRotation % 180 == 90) sz.width else sz.height).toFloat()
@@ -141,7 +165,7 @@ class FrameProcessor : SurfaceProcessor {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glViewport((directW - vw) / 2, (directH - vh) / 2, vw, vh)
         uprightProgram?.draw(inp.texture, texMatrix, TexMath.uprightToTexInput(uprightRotation, texMatrix), flipY = false)
-        e.swap(directEs)
+        e.swap(es)
     }
 
     override fun onInputSurface(request: SurfaceRequest) {
@@ -221,6 +245,9 @@ class FrameProcessor : SurfaceProcessor {
 
         if (directWin != null && outputs.isEmpty()) {
             try { drawDirect(e, inp) } catch (t: Throwable) { AppLog.w("GL", "Lens preview failed", t); directWin = null }
+        }
+        if (streamWin != null) {
+            try { drawStream(e, inp) } catch (t: Throwable) { AppLog.w("GL", "Live view frame failed", t); streamWin = null }
         }
         val sink = analysisSink
         if (sink != null && !sink.isBusy()) {

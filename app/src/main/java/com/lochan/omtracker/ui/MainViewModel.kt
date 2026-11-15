@@ -121,6 +121,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var countdownJob: Job? = null
     private var lastNudge: Pair<Float, Float>? = null
 
+    /** Wi-Fi live view: a page any browser on the same Wi-Fi/hotspot can open, with remote buttons. */
+    val liveView = com.lochan.omtracker.stream.LiveView(app, engine.processor) { cmd ->
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            AppLog.i("LiveView", "Remote: $cmd")
+            when (cmd) {
+                "shutter" -> onShutter()
+                "track" -> toggleTracking()
+                "zoomin" -> engine.setZoom(engine.currentZoom() * 1.25f)
+                "zoomout" -> engine.setZoom(engine.currentZoom() / 1.25f)
+                "flip" -> switchCamera()
+            }
+        }
+    }
+
     init {
         engine.processor.analysisSink = tracker
         tracker.headingAt = { t -> gimbal.headingAt(t) }
@@ -152,6 +166,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { meterOnSubject() }
         engine.onLensWanted = { key, _ -> _ui.update { it.copy(lensKey = key) } }
         viewModelScope.launch { settings.flow.collect { com.lochan.omtracker.tracking.Detectors.preferYolo = it.yolo } }
+        viewModelScope.launch {
+            settings.flow.collect { s ->
+                if (s.liveView && !liveView.state.value.running) liveView.start(maxKbps = if (s.liveViewHd) 6000 else 3000, width = if (s.liveViewHd) 1080 else 720, height = if (s.liveViewHd) 1920 else 1280)
+                else if (!s.liveView && liveView.state.value.running) liveView.stop()
+            }
+        }
+        viewModelScope.launch {
+            while (true) {
+                val c = engine.state.value
+                liveView.status = listOfNotNull(
+                    if (c.recording) "● REC" else null,
+                    if (_ui.value.tracking) "Tracking" else null,
+                    "%.1f×".format(c.zoom),
+                    c.videoLabel.takeIf { it.isNotEmpty() },
+                ).joinToString(" · ")
+                kotlinx.coroutines.delay(500)
+            }
+        }
         autoConnect()
     }
 
@@ -1121,6 +1153,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        liveView.stop()
         gimbal.removeSource(trackingCtl)
         gimbal.removeSource(joystick)
         gimbal.removeSource(script)

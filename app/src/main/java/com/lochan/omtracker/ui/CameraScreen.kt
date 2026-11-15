@@ -291,6 +291,9 @@ private fun TopBar(
                 StatusChip(label, dot = dot)
             }
             if (ui.adjustFraming) StatusChip("Drag to set where the subject sits", dot = Accent)
+            val live by vm.liveView.state.collectAsStateWithLifecycle()
+            if (live.running) StatusChip("Live · ${live.url?.removePrefix("http://")}" + if (live.viewers > 0) " · ${live.viewers} watching" else "", dot = if (live.viewers > 0) RecRed else Ok)
+            live.error?.let { StatusChip(it, fill = Danger.copy(alpha = 0.85f)) }
             cam.error?.let { StatusChip(it, fill = Danger.copy(alpha = 0.85f)) }
             if (ui.crashed) StatusChip("Crash log ready", fill = Danger.copy(alpha = 0.85f), onClick = onOpenLab)
         }

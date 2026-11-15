@@ -52,6 +52,8 @@ data class AppSettings(
     val nightPhoto: Boolean = false,
     val yolo: Boolean = true,
     val hevc: Boolean = true,
+    val liveView: Boolean = false,
+    val liveViewHd: Boolean = false,
     val framingX: Float = 0.5f,
     val framingY: Float = 0.42f,
     /** Where the eyes sit when a face is followed (selfies): about a third of the way down. */
@@ -114,7 +116,7 @@ class SettingsStore(context: Context) {
         put("grid", s.grid); put("histogram", s.histogram); put("showDetections", s.showDetections)
         put("showTrackerView", s.showTrackerView)
         put("trackSpeed", s.trackSpeed.name); put("subject", s.subject.name); put("deadzoneDeg", s.deadzoneDeg.toDouble())
-        put("trackTilt", s.trackTilt); put("stickFraming", s.stickFraming); put("nightPhoto", s.nightPhoto); put("yolo", s.yolo); put("hevc", s.hevc); put("framingX", s.framingX.toDouble()); put("framingY", s.framingY.toDouble())
+        put("trackTilt", s.trackTilt); put("stickFraming", s.stickFraming); put("nightPhoto", s.nightPhoto); put("yolo", s.yolo); put("hevc", s.hevc); put("liveView", s.liveView); put("liveViewHd", s.liveViewHd); put("framingX", s.framingX.toDouble()); put("framingY", s.framingY.toDouble())
         put("faceFramingY", s.faceFramingY.toDouble())
         put("latencyFactor", s.latencyFactor.toDouble())
         put("gestures", s.gestures); put("gestureRecord", s.gestureRecord)
@@ -156,6 +158,8 @@ class SettingsStore(context: Context) {
             nightPhoto = j.optBoolean("nightPhoto", d.nightPhoto),
             yolo = j.optBoolean("yolo", d.yolo),
             hevc = j.optBoolean("hevc", d.hevc),
+            liveView = j.optBoolean("liveView", d.liveView),
+            liveViewHd = j.optBoolean("liveViewHd", d.liveViewHd),
             framingX = f("framingX", d.framingX),
             framingY = f("framingY", d.framingY),
             faceFramingY = f("faceFramingY", d.faceFramingY),
