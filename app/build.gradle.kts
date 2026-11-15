@@ -41,7 +41,11 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions { jvmTarget = "17" }
+    kotlinOptions {
+        jvmTarget = "17"
+        // LiteRT 2.3 ships Kotlin 2.4 metadata; its API is plain enough for this compiler to use as is.
+        freeCompilerArgs += "-Xskip-metadata-version-check"
+    }
 
     buildFeatures {
         compose = true
