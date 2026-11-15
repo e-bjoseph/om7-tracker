@@ -103,6 +103,7 @@ private class Slot<T : Any>(private val what: String, private val make: () -> T,
  * fingerprints, and a pose model for where the head is. Created and used only on the tracker's worker thread.
  */
 class Detectors(private val context: Context) {
+    private val yolo: Slot<YoloDetector> = Slot("YOLO detector", { YoloDetector.load(context) ?: throw IllegalStateException("model missing") }, { it.close() }).load()
     private val objects: Slot<ObjectDetector>? = if (!hasModel(context, OBJECT_MODEL)) null else Slot(
         "Object detector",
         {
@@ -170,6 +171,7 @@ class Detectors(private val context: Context) {
     val status: String
         get() {
             val parts = ArrayList<String>()
+            if (preferYolo && yolo.engine != null) parts += "YOLO11n on ${if (yolo.engine!!.onGpu) "GPU" else "CPU"}"
             parts += when {
                 objects == null -> "Object model missing"
                 objects.problem != null -> objects.problem!!
@@ -182,7 +184,8 @@ class Detectors(private val context: Context) {
             return parts.joinToString(" · ")
         }
 
-    fun objects(image: MPImage): List<Det> {
+    fun objects(image: MPImage, bmp: android.graphics.Bitmap? = null): List<Det> {
+        if (preferYolo && bmp != null && yolo.engine != null) return yolo.run(emptyList<Det>()) { it.detect(bmp) }
         return objects?.run(emptyList<Det>()) { od ->
             val w = image.width.toFloat()
             val h = image.height.toFloat()
@@ -247,6 +250,7 @@ class Detectors(private val context: Context) {
 
     /** "objects 24 ms, faces 3 ms, embed 6 ms, pose 20 ms" averaged since the last call. */
     fun timings(): String = listOfNotNull(
+        yolo.takeAvgMs().takeIf { it >= 0 }?.let { "yolo %.0f ms".format(it) },
         objects?.takeAvgMs()?.takeIf { it >= 0 }?.let { "objects %.0f ms".format(it) },
         faces?.takeAvgMs()?.takeIf { it >= 0 }?.let { "faces %.0f ms".format(it) },
         embedder?.takeAvgMs()?.takeIf { it >= 0 }?.let { "embed %.0f ms".format(it) },
@@ -254,6 +258,7 @@ class Detectors(private val context: Context) {
     ).joinToString(", ").ifEmpty { "no detector runs" }
 
     fun close() {
+        yolo.shutdown()
         objects?.shutdown()
         faces?.shutdown()
         embedder?.shutdown()
@@ -261,6 +266,8 @@ class Detectors(private val context: Context) {
     }
 
     companion object {
+        /** YOLO11n for objects when its model is there (Settings → Object detector); else EfficientDet. */
+        @Volatile var preferYolo = true
         const val OBJECT_MODEL = "efficientdet_lite0.tflite"
         const val FACE_MODEL = "blaze_face_short_range.tflite"
         const val EMBED_MODEL = "mobilenet_v3_small.tflite"

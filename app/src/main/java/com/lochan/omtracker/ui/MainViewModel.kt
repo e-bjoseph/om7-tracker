@@ -151,6 +151,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { watchHeat() }
         viewModelScope.launch { meterOnSubject() }
         engine.onLensWanted = { key, _ -> _ui.update { it.copy(lensKey = key) } }
+        viewModelScope.launch { settings.flow.collect { com.lochan.omtracker.tracking.Detectors.preferYolo = it.yolo } }
         autoConnect()
     }
 

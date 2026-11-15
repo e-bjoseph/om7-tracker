@@ -163,7 +163,7 @@ class DirectCamera(
     fun refresh() = handler.post { repeat() }
 
     /** Starts recording; [rotation] is the clockwise turn that makes the picture upright. */
-    fun startRecording(uhd: Boolean, bitrate: Int, audio: Boolean, rotation: Int, name: String, started: (Boolean) -> Unit) = handler.post {
+    fun startRecording(uhd: Boolean, bitrate: Int, audio: Boolean, rotation: Int, name: String, hevc: Boolean, started: (Boolean) -> Unit) = handler.post {
         try {
             val size = recordSize(uhd)
             val values = ContentValues().apply {
@@ -179,7 +179,7 @@ class DirectCamera(
             r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             r.setOutputFile(fd.fileDescriptor)
-            r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            r.setVideoEncoder(if (hevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
             r.setVideoSize(size.width, size.height)
             r.setVideoFrameRate(fps)
             r.setVideoEncodingBitRate(bitrate)
@@ -196,7 +196,7 @@ class DirectCamera(
             startSession(r.surface) {
                 try {
                     r.start()
-                    AppLog.i(TAG, "Lens $id recording ${size.width}x${size.height} $fps fps")
+                    AppLog.i(TAG, "Lens $id recording ${size.width}x${size.height} $fps fps ${if (hevc) "HEVC" else "H.264"} ${bitrate / 1_000_000} Mbps")
                     started(true)
                 } catch (t: Throwable) {
                     AppLog.e(TAG, "Lens $id record start failed", t)

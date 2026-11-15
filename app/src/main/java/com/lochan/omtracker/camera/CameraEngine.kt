@@ -183,6 +183,12 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         this.lensKey = lensKey
         val lens = lensKey?.let { k -> lenses().firstOrNull { it.key == k } }
         lensFactor = lens?.factor ?: 1f
+        val main = if (lens == null && mode == CaptureMode.VIDEO && settings.value.hevc)
+            lenses().firstOrNull { it.facing == lensFacing && !it.hidden && it.physicalId == null } else null
+        if (main != null) {
+            bindDirect(main, mode)
+            return
+        }
         if (lens?.hidden == true) {
             if (mode == CaptureMode.VIDEO || mode == CaptureMode.PHOTO || mode == CaptureMode.DYNAMIC_ZOOM) {
                 bindDirect(lens, mode)
@@ -432,7 +438,7 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         if (side.size < 2) return false
         val want = side.filter { it.factor <= ratio * 1.04f }.maxByOrNull { it.factor } ?: side.minBy { it.factor }
         val main = side.firstOrNull { !it.hidden }?.key
-        val cur = if (direct != null) lensKey else main
+        val cur = lensKey ?: main
         if (want.key == cur || (!want.hidden && direct == null)) return false
         AppLog.i(TAG, "Zoom %.1f×: switching to ${want.label}".format(ratio))
         pendingZoom = ratio
@@ -537,8 +543,10 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
      * camera stream turned upright, and the stream is the active sensor area cropped to its aspect ratio. With
      * the zoom-ratio API (Android 11+) regions are relative to the zoomed view, so zoom needs no correction.
      */
-    private fun sensorRegion(c2: Camera2CameraInfo, r: NRect): MeteringRectangle? {
-        val active = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return null
+    private fun sensorRegion(c2: Camera2CameraInfo, r: NRect): MeteringRectangle? =
+        c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let { sensorRegion(it, r) }
+
+    private fun sensorRegion(active: android.graphics.Rect, r: NRect): MeteringRectangle? {
         val u = TexMath.uprightToSensor(processor.uprightRotation)
         val p = TexMath.apply3(u, r.l, r.t)
         val q = TexMath.apply3(u, r.r, r.b)
@@ -576,7 +584,7 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
             val cfg = settings.value
             val micOk = ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             val rate = if (cfg.highBitrate) (if (cfg.video.uhd) 80_000_000 else 24_000_000) else (if (cfg.video.uhd) 45_000_000 else 16_000_000)
-            d.startRecording(cfg.video.uhd, rate, cfg.audio && micOk, processor.uprightRotation, "OMT_${stamp()}.mp4") { ok ->
+            d.startRecording(cfg.video.uhd, rate, cfg.audio && micOk, processor.uprightRotation, "OMT_${stamp()}.mp4", cfg.hevc) { ok ->
                 mainExecutor.execute {
                     if (ok) state.update { it.copy(recording = true, lapse = false, recordStartMs = android.os.SystemClock.elapsedRealtime(), recordedMs = 0) }
                     else state.update { it.copy(error = "Recording on this lens failed") }
@@ -814,7 +822,7 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         val cfg = settings.value
         state.update {
             it.copy(bound = true, direct = true, error = null, caps = null,
-                videoLabel = if (mode.isPhoto) "Photo 4:3 · ${lens.label}" else (if (cfg.video.uhd) "4K" else "1080p") + " ${d.fps} · ${lens.label}")
+                videoLabel = if (mode.isPhoto) "Photo 4:3 · ${lens.label}" else (if (cfg.video.uhd) "4K" else "1080p") + " ${d.fps}" + (if (cfg.hevc) " HEVC" else "") + (if (lens.hidden) " · ${lens.label}" else ""))
         }
         publishZoom(d.zoomRange.lower, d.zoomRange.upper)
         AppLog.i(TAG, "Bound $mode on ${lens.label} (camera ${lens.cameraId}, ×%.2f), zoom %.1f–%.1f".format(lens.factor, d.zoomRange.lower, d.zoomRange.upper))
@@ -835,6 +843,14 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         val effect = settings.value.colorEffect
         if (effect != 0) b.set(CaptureRequest.CONTROL_EFFECT_MODE, effect)
         b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, state.value.evIndex)
+        // Focus and exposure follow the tracked subject, as on the main camera path.
+        val d = direct ?: return
+        subjectRegion?.let { r ->
+            val active = d.chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@let
+            val reg = sensorRegion(active, r) ?: return@let
+            if (m.focusDiopters == null && (d.chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0) b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(reg))
+            if (m.iso == null && m.shutterNs == null && (d.chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(reg))
+        }
     }
 
     /** The screen surface that shows a directly opened lens (null when it goes away). */

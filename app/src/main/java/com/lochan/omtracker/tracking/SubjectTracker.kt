@@ -792,7 +792,7 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         try {
             val d = ensureDetectors()
             val image = BitmapImageBuilder(bmp).build()
-            val objects = if (j.objects) d.objects(image) else null
+            val objects = if (j.objects) d.objects(image, bmp) else null
             val faces = if (j.faces) d.faces(image) else null
             val prints = if (j.crops.isEmpty()) emptyList() else {
                 val px = IntArray(bmp.width * bmp.height)

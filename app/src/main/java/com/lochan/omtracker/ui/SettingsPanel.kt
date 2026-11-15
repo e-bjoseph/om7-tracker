@@ -59,6 +59,8 @@ fun SettingsPanel(vm: MainViewModel, s: AppSettings, onClose: () -> Unit) {
 
             item { Section("Video") }
             item { Choice("Resolution", VideoPreset.entries.toList(), s.video, { it.label }) { v -> set { it.copy(video = v) } } }
+            item { Toggle("Better object detection (YOLO11n)", "Newer detector for things that aren't people. Runs on the GPU; off = the old EfficientDet", s.yolo) { v -> set { it.copy(yolo = v) } } }
+            item { Toggle("HEVC video (H.265)", "Sharper video at the same file size. Records through the direct camera path", s.hevc) { v -> set { it.copy(hevc = v) } } }
             item { Toggle("Night photo", "Phone's own Night mode in Photo (main lens). Tracking pauses while it's on.", s.nightPhoto) { v -> set { it.copy(nightPhoto = v) } } }
             item { Toggle("High bitrate", "Bigger files, more detail", s.highBitrate) { v -> set { it.copy(highBitrate = v) } } }
             item { Toggle("Record audio", null, s.audio) { v -> set { it.copy(audio = v) } } }

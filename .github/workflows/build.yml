@@ -21,6 +21,29 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      # YOLO11n object detector, exported to TensorFlow Lite (float16, 320 px) once and cached.
+      - name: Cache YOLO model
+        id: yolo-cache
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets/models/yolo11n_float16.tflite
+          key: yolo11n-float16-320-v1
+
+      - uses: actions/setup-python@v5
+        if: steps.yolo-cache.outputs.cache-hit != 'true'
+        with:
+          python-version: '3.11'
+
+      - name: Export YOLO11n to TFLite
+        if: steps.yolo-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          pip install --quiet ultralytics
+          mkdir -p /tmp/yolo && cd /tmp/yolo
+          yolo export model=yolo11n.pt format=tflite imgsz=320 half=True
+          ls -la yolo11n_saved_model
+          cp yolo11n_saved_model/yolo11n_float16.tflite $GITHUB_WORKSPACE/app/src/main/assets/models/
+
       - name: Build debug APK and run unit tests
         env:
           CI: "true"
