@@ -133,7 +133,7 @@ fun CameraScreen(vm: MainViewModel, hasCamera: Boolean, onRequestPermissions: ()
         }
 
         val aspect = frameAspect(target, ui.mode, landscape)
-        PreviewOverlay(vm, ui, target, settings, aspect, mirror = ui.lensFacing == CameraSelector.LENS_FACING_FRONT)
+        PreviewOverlay(vm, ui, target, settings, aspect, mirror = ui.lensFacing == CameraSelector.LENS_FACING_FRONT && !cam.direct)
 
         if (settings.teleprompter) Teleprompter(settings, cam.recording, Modifier.align(Alignment.TopCenter).padding(top = 52.dp))
 
