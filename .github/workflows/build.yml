@@ -27,7 +27,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/assets/models/yolo11n_float16.tflite
-          key: yolo11n-float16-320-v1
+          key: yolo11n-litert-w8a32-320-v2
 
       - uses: actions/setup-python@v5
         if: steps.yolo-cache.outputs.cache-hit != 'true'
@@ -40,9 +40,9 @@ jobs:
         run: |
           pip install --quiet ultralytics
           mkdir -p /tmp/yolo && cd /tmp/yolo
-          yolo export model=yolo11n.pt format=tflite imgsz=320 half=True
-          ls -la yolo11n_saved_model
-          cp yolo11n_saved_model/yolo11n_float16.tflite $GITHUB_WORKSPACE/app/src/main/assets/models/
+          yolo export model=yolo11n.pt format=litert imgsz=320 quantize=w8a32
+          find . -name "*.tflite" -exec ls -la {} \;
+          cp "$(find . -name '*.tflite' | head -1)" $GITHUB_WORKSPACE/app/src/main/assets/models/yolo11n_float16.tflite
 
       - name: Build debug APK and run unit tests
         env:
