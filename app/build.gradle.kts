@@ -15,8 +15,8 @@ android {
         applicationId = "com.lochan.omtracker"
         minSdk = 29
         targetSdk = 35
-        versionCode = 27
-        versionName = "0.8.1"
+        versionCode = 28
+        versionName = "0.8.2"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
@@ -82,9 +82,8 @@ dependencies {
     implementation("androidx.camera:camera-extensions:$camerax")
 
     implementation("com.google.mediapipe:tasks-vision:0.10.14")
-    implementation("org.tensorflow:tensorflow-lite:2.16.1")
-    implementation("org.tensorflow:tensorflow-lite-gpu:2.16.1")
-    implementation("org.tensorflow:tensorflow-lite-gpu-api:2.16.1")
+    implementation("com.google.ai.edge.litert:litert:2.3.0")
+    implementation("com.google.ai.edge.litert:litert-gpu:2.3.0")
     implementation("org.opencv:opencv:4.10.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 

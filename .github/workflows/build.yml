@@ -27,7 +27,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/assets/models/yolo11n_float16.tflite
-          key: yolo11n-litert-w8a32-320-v3
+          key: yolo11n-litert-fp32-320-v4
 
       - uses: actions/setup-python@v5
         if: steps.yolo-cache.outputs.cache-hit != 'true'
@@ -42,7 +42,7 @@ jobs:
           pip install --quiet torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install --quiet ultralytics litert-torch
           mkdir -p /tmp/yolo && cd /tmp/yolo
-          yolo export model=yolo11n.pt format=litert imgsz=320 quantize=w8a32
+          yolo export model=yolo11n.pt format=litert imgsz=320
           find . -name "*.tflite" -exec ls -la {} \;
           cp "$(find . -name '*.tflite' | head -1)" $GITHUB_WORKSPACE/app/src/main/assets/models/yolo11n_float16.tflite
 
