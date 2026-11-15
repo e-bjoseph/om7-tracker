@@ -270,3 +270,14 @@ fun Dot(color: Color, size: Dp = 8.dp) = Box(Modifier.size(size).background(colo
 
 @Composable
 fun FillBox(content: @Composable () -> Unit) = Box(Modifier.fillMaxSize()) { content() }
+
+fun DrawScope.iconQr(c: Color) {
+    val w = size.width; val s = w * 0.36f; val sw = w * 0.09f
+    listOf(Offset(0f, 0f), Offset(w - s, 0f), Offset(0f, w - s)).forEach { o ->
+        drawRect(c, o + Offset(sw / 2, sw / 2), Size(s - sw, s - sw), style = Stroke(sw))
+        drawRect(c, o + Offset(s * 0.35f, s * 0.35f), Size(s * 0.3f, s * 0.3f))
+    }
+    drawRect(c, Offset(w * 0.62f, w * 0.62f), Size(w * 0.14f, w * 0.14f))
+    drawRect(c, Offset(w * 0.86f, w * 0.86f), Size(w * 0.14f, w * 0.14f))
+    drawRect(c, Offset(w * 0.86f, w * 0.62f), Size(w * 0.14f, w * 0.14f))
+}

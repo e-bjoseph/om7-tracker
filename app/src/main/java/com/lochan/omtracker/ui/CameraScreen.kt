@@ -137,7 +137,11 @@ fun CameraScreen(vm: MainViewModel, hasCamera: Boolean, onRequestPermissions: ()
 
         if (settings.teleprompter) Teleprompter(settings, cam.recording, Modifier.align(Alignment.TopCenter).padding(top = 52.dp))
 
-        TopBar(vm, ui, cam, gimbal, target, settings, onOpenLab, Modifier.align(Alignment.TopCenter))
+        var showLive by remember { mutableStateOf(false) }
+        TopBar(vm, ui, cam, gimbal, target, settings, onOpenLab, Modifier.align(Alignment.TopCenter)) {
+            if (!settings.liveView) vm.settings.update { it.copy(liveView = true) }
+            showLive = true
+        }
 
         if (landscape) {
             LeftControls(vm, ui, cam, Modifier.align(Alignment.CenterStart).padding(start = 12.dp))
@@ -162,6 +166,7 @@ fun CameraScreen(vm: MainViewModel, hasCamera: Boolean, onRequestPermissions: ()
         }
         ui.busyText?.let { Box(Modifier.align(Alignment.Center).offset(y = 90.dp)) { StatusChip(it, dot = Warn) } }
         ui.message?.let { Box(Modifier.align(if (landscape) Alignment.BottomCenter else Alignment.Center).padding(bottom = if (landscape) 24.dp else 0.dp).offset(y = if (landscape) 0.dp else 150.dp)) { StatusChip(it, fill = GlassFillStrong) } }
+        if (showLive) LiveSheet(vm, Modifier.align(Alignment.Center)) { showLive = false }
         if (ui.showSettings) SettingsPanel(vm, settings, onClose = { vm.showSettings(false) })
     }
 }
@@ -264,6 +269,7 @@ private fun TopBar(
     settings: AppSettings,
     onOpenLab: () -> Unit,
     modifier: Modifier,
+    onLive: () -> Unit = {},
 ) {
     Column(modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -276,6 +282,8 @@ private fun TopBar(
             if (cam.recording) RecordingPill(cam, vm)
             else StatusChip(cam.videoLabel.ifEmpty { "…" }, onClick = { vm.showSettings(true) }, desc = "Quality ${cam.videoLabel}. Change in settings")
             Spacer(Modifier.weight(1f))
+            val liveOn by vm.liveView.state.collectAsStateWithLifecycle()
+            GlassIconButton("Live view: show the QR code to watch from another device", active = liveOn.running, size = 44.dp, onClick = onLive) { iconQr(it) }
             GlassIconButton("Gimbal Lab", size = 44.dp, onClick = onOpenLab) { iconWrench(it) }
             GlassIconButton("Settings", size = 44.dp, onClick = { vm.showSettings(true) }) { iconGear(it) }
         }
@@ -550,5 +558,39 @@ private fun Teleprompter(settings: AppSettings, recording: Boolean, modifier: Mo
             textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth().verticalScroll(scroll),
         )
+    }
+}
+
+
+/** Live view card: QR code of the page's link, the link, who's watching, and a stop button. */
+@Composable
+private fun LiveSheet(vm: MainViewModel, modifier: Modifier, onClose: () -> Unit) {
+    val live by vm.liveView.state.collectAsStateWithLifecycle()
+    val qr = remember(live.url) { live.url?.let { com.lochan.omtracker.stream.Qr.bitmap(it, 600)?.asImageBitmap() } }
+    Column(
+        modifier.padding(24.dp).glass(RoundedCornerShape(28.dp), GlassFillStrong).padding(20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Live view", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            GlassIconButton("Close", size = 40.dp, onClick = onClose) { iconClose(it) }
+        }
+        when {
+            live.error != null -> Text(live.error!!, color = Color.White)
+            !live.running || qr == null -> Text("Starting…", color = Color.White)
+            else -> {
+                androidx.compose.foundation.Image(qr, "QR code for ${live.url}", Modifier.size(240.dp).clip(RoundedCornerShape(16.dp)))
+                Text(live.url ?: "", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (live.viewers > 0) "${live.viewers} watching" else "Scan with a phone on the same Wi-Fi or this phone's hotspot",
+                    color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp, textAlign = TextAlign.Center,
+                )
+            }
+        }
+        ToolTile("Stop live view", false, Modifier.fillMaxWidth(), onClick = {
+            vm.settings.update { it.copy(liveView = false) }
+            onClose()
+        }) { iconClose(it) }
     }
 }

@@ -37,7 +37,12 @@ import kotlin.concurrent.thread
  * that send commands back. The picture is a separate 720p stream drawn by [FrameProcessor], so the 4K
  * recording is untouched.
  */
-class LiveView(private val context: Context, private val processor: FrameProcessor, private val onCommand: (String) -> Unit) {
+class LiveView(
+    private val context: Context,
+    private val processor: FrameProcessor,
+    private val onJoystick: (Float, Float) -> Unit,
+    private val onCommand: (String) -> Unit,
+) {
     data class State(val running: Boolean = false, val url: String? = null, val viewers: Int = 0, val error: String? = null)
 
     private val _state = MutableStateFlow(State())
@@ -111,6 +116,29 @@ class LiveView(private val context: Context, private val processor: FrameProcess
         _state.value = State()
     }
 
+    // ---------------------------------------------------------------- web joystick, with a dead-man stop
+
+    @Volatile private var joyAtMs = 0L
+    @Volatile private var joyMoving = false
+
+    private fun joy(x: Float, y: Float) {
+        joyAtMs = android.os.SystemClock.uptimeMillis()
+        joyMoving = x != 0f || y != 0f
+        onJoystick(x, y)
+        if (joyMoving && !watchdog) {
+            watchdog = true
+            thread(isDaemon = true, name = "live-joy-stop") {
+                // No update for 400 ms (page closed, Wi-Fi dropped): stop the gimbal.
+                while (joyMoving) {
+                    Thread.sleep(100)
+                    if (android.os.SystemClock.uptimeMillis() - joyAtMs > 400) { joyMoving = false; onJoystick(0f, 0f) }
+                }
+                watchdog = false
+            }
+        }
+    }
+    @Volatile private var watchdog = false
+
     // ---------------------------------------------------------------- tiny HTTP server
 
     private fun serve(ss: ServerSocket) {
@@ -141,6 +169,11 @@ class LiveView(private val context: Context, private val processor: FrameProcess
             method == "POST" && path == "/offer" -> {
                 val answer = answer(body)
                 if (answer == null) reply(out, "text/plain", "busy", 503) else reply(out, "application/sdp", answer)
+            }
+            method == "POST" && path.startsWith("/joy") -> {
+                val q = path.substringAfter("?", "").split("&").associate { it.substringBefore("=") to (it.substringAfter("=").toFloatOrNull() ?: 0f) }
+                joy((q["x"] ?: 0f).coerceIn(-1f, 1f), (q["y"] ?: 0f).coerceIn(-1f, 1f))
+                reply(out, "text/plain", "ok")
             }
             method == "POST" && path.startsWith("/cmd/") -> {
                 val c = path.removePrefix("/cmd/").take(20)
@@ -175,7 +208,7 @@ class LiveView(private val context: Context, private val processor: FrameProcess
             override fun onIceGatheringChange(s: PeerConnection.IceGatheringState) { if (s == PeerConnection.IceGatheringState.COMPLETE) done.countDown() }
             override fun onConnectionChange(s: PeerConnection.PeerConnectionState) { AppLog.d(TAG, "Viewer: $s"); countViewers() }
             override fun onSignalingChange(s: PeerConnection.SignalingState) {}
-            override fun onIceConnectionChange(s: PeerConnection.IceConnectionState) {}
+            override fun onIceConnectionChange(s: PeerConnection.IceConnectionState) { AppLog.d(TAG, "Viewer network: $s") }
             override fun onIceConnectionReceivingChange(b: Boolean) {}
             override fun onIceCandidate(c: IceCandidate) {}
             override fun onIceCandidatesRemoved(c: Array<out IceCandidate>) {}
@@ -185,14 +218,20 @@ class LiveView(private val context: Context, private val processor: FrameProcess
             override fun onRenegotiationNeeded() {}
             override fun onAddTrack(r: org.webrtc.RtpReceiver, s: Array<out org.webrtc.MediaStream>) {}
         }) ?: return null
-        val tr = pc.addTransceiver(t, RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY, listOf("cam")))
+        // Apply the browser's offer first, then put our camera on the video slot it offered. (A transceiver added
+        // before the offer isn't matched to it, which left the video slot empty: "Connecting…" with no picture.)
+        if (!await { obs -> pc.setRemoteDescription(obs, SessionDescription(SessionDescription.Type.OFFER, offerSdp)) }) { pc.dispose(); return null }
+        val tr = pc.transceivers.firstOrNull { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO }
+            ?: run { AppLog.w(TAG, "Offer had no video"); pc.dispose(); return null }
+        tr.direction = RtpTransceiver.RtpTransceiverDirection.SEND_ONLY
+        tr.sender.setTrack(t, false)
+        tr.sender.setStreams(listOf("cam"))
         // Cap the bitrate and keep the frame rate (drop sharpness first when Wi-Fi is weak): smooth beats sharp for a monitor.
         tr.sender.parameters.let { p ->
             p.encodings.forEach { it.maxBitrateBps = maxKbps * 1000; it.maxFramerate = 30 }
             p.degradationPreference = org.webrtc.RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
             tr.sender.parameters = p
         }
-        if (!await { obs -> pc.setRemoteDescription(obs, SessionDescription(SessionDescription.Type.OFFER, offerSdp)) }) { pc.dispose(); return null }
         var ans: SessionDescription? = null
         val got = CountDownLatch(1)
         pc.createAnswer(object : Sdp() {
@@ -205,7 +244,10 @@ class LiveView(private val context: Context, private val processor: FrameProcess
         done.await(3, TimeUnit.SECONDS) // all local addresses gathered (no trickle: one round trip)
         synchronized(peers) { peers += pc }
         AppLog.i(TAG, "Viewer joined")
-        return pc.localDescription?.description
+        val sdp = pc.localDescription?.description
+        AppLog.d(TAG, "Answer has ${sdp?.lines()?.count { it.startsWith("a=candidate") } ?: 0} address(es): " +
+            (sdp?.lines()?.filter { it.startsWith("a=candidate") }?.joinToString(" | ") { it.split(" ").getOrNull(4) ?: "?" } ?: ""))
+        return sdp
     }
 
     private fun countViewers() {
@@ -259,6 +301,9 @@ button:active{transform:scale(.94)}
 #rec{background:#ff3b30}
 .top{position:fixed;top:12px;left:12px;right:12px;display:flex;justify-content:space-between;gap:8px;font:600 13px system-ui}
 .chip{padding:8px 12px;border-radius:18px;background:rgba(18,22,25,.7);border:1px solid rgba(255,255,255,.14)}
+#pad{position:fixed;left:24px;bottom:96px;width:160px;height:160px;border-radius:50%;background:rgba(18,22,25,.55);border:1px solid rgba(255,255,255,.2);display:none;touch-action:none}
+#knob{position:absolute;left:50%;top:50%;width:64px;height:64px;margin:-32px 0 0 -32px;border-radius:50%;background:rgba(255,255,255,.85)}
+#js.on{background:#7dd3fc;color:#0b1220}
 #tap{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.5);font:600 18px system-ui}
 </style></head><body>
 <div class="wrap"><video id="v" autoplay playsinline muted></video></div>
@@ -269,8 +314,10 @@ button:active{transform:scale(.94)}
 <button data-c="zoomout" aria-label="Zoom out">−</button>
 <button data-c="zoomin" aria-label="Zoom in">+</button>
 <button data-c="flip">Flip</button>
+<button id="js">Stick</button>
 <button id="fs">Full</button>
 </div>
+<div id="pad" aria-label="Joystick: drag to move the gimbal"><div id="knob"></div></div>
 <div id="tap">Tap to start</div>
 <script>
 const v=document.getElementById('v'),conn=document.getElementById('conn');
@@ -279,6 +326,7 @@ async function go(){
   const pc=new RTCPeerConnection();
   pc.addTransceiver('video',{direction:'recvonly'});
   pc.ontrack=e=>{try{e.receiver.playoutDelayHint=0;e.receiver.jitterBufferTarget=0}catch(_){} v.srcObject=e.streams[0]||new MediaStream([e.track]);v.play().catch(()=>{document.getElementById('tap').style.display='flex'})};
+  pc.oniceconnectionstatechange=()=>{if(pc.connectionState!=='connected')conn.textContent='Network: '+pc.iceConnectionState};
   pc.onconnectionstatechange=()=>{conn.textContent={connected:'Live',connecting:'Connecting…',disconnected:'Reconnecting…',failed:'Lost',closed:'Closed'}[pc.connectionState]||pc.connectionState;
     if(pc.connectionState==='failed'||pc.connectionState==='disconnected'){pc.close();setTimeout(go,1500)}};
   await pc.setLocalDescription(await pc.createOffer());
@@ -292,6 +340,16 @@ document.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>fetch('/cmd/'+b.d
 document.getElementById('rec').onclick=()=>fetch('/cmd/shutter',{method:'POST'});
 document.getElementById('fs').onclick=()=>{(document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen()).catch(()=>{})};
 setInterval(()=>fetch('/status').then(r=>r.text()).then(t=>document.getElementById('st').textContent=t).catch(()=>{}),1000);
+const pad=document.getElementById('pad'),knob=document.getElementById('knob'),jsb=document.getElementById('js');
+let jx=0,jy=0,sent='',drag=false;
+jsb.onclick=()=>{const on=pad.style.display!=='block';pad.style.display=on?'block':'none';jsb.classList.toggle('on',on)};
+function setKnob(x,y){knob.style.transform='translate('+(x*48)+'px,'+(-y*48)+'px)'}
+function mv(e){const r=pad.getBoundingClientRect();let x=(e.clientX-r.left-r.width/2)/(r.width/2),y=-(e.clientY-r.top-r.height/2)/(r.height/2);const m=Math.hypot(x,y);if(m>1){x/=m;y/=m}jx=x;jy=y;setKnob(x,y)}
+pad.onpointerdown=e=>{drag=true;pad.setPointerCapture(e.pointerId);mv(e)};
+pad.onpointermove=e=>{if(drag)mv(e)};
+pad.onpointerup=pad.onpointercancel=()=>{drag=false;jx=0;jy=0;setKnob(0,0);send(true)};
+function send(force){const k=jx.toFixed(2)+','+jy.toFixed(2);if(!force&&k===sent&&k==='0.00,0.00')return;sent=k;fetch('/joy?x='+jx.toFixed(2)+'&y='+jy.toFixed(2),{method:'POST'}).catch(()=>{})}
+setInterval(()=>{if(drag)send(false)},70);
 go().catch(e=>conn.textContent='Error: '+e);
 </script></body></html>"""
     }

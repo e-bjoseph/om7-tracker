@@ -15,8 +15,8 @@ android {
         applicationId = "com.lochan.omtracker"
         minSdk = 29
         targetSdk = 35
-        versionCode = 30
-        versionName = "0.9.1"
+        versionCode = 31
+        versionName = "0.9.2"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
@@ -89,6 +89,7 @@ dependencies {
     implementation("com.google.ai.edge.litert:litert:2.3.0")
     implementation("com.google.ai.edge.litert:litert-gpu:2.3.0")
     implementation("io.getstream:stream-webrtc-android:1.3.9")
+    implementation("com.google.zxing:core:3.5.3")
     implementation("org.opencv:opencv:4.10.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 

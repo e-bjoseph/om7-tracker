@@ -122,7 +122,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var lastNudge: Pair<Float, Float>? = null
 
     /** Wi-Fi live view: a page any browser on the same Wi-Fi/hotspot can open, with remote buttons. */
-    val liveView = com.lochan.omtracker.stream.LiveView(app, engine.processor) { cmd ->
+    val liveView = com.lochan.omtracker.stream.LiveView(app, engine.processor, { x, y -> setJoystick(x, y) }) { cmd ->
         android.os.Handler(android.os.Looper.getMainLooper()).post {
             AppLog.i("LiveView", "Remote: $cmd")
             when (cmd) {
