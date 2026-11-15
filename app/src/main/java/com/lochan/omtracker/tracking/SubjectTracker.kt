@@ -523,7 +523,9 @@ class SubjectTracker(private val context: Context, private val settings: Setting
 
     private fun check(s: Float, tNs: Long, gallerySize: Int) {
         // With nobody else around there's no one to confuse them with: a low score is the light or the angle.
-        val alone = kind != Kind.OBJECT && othersInView() == 0
+        // Named objects (laptop, vase…) now only count others of the same kind, so "alone" holds for them too:
+        // their look changes a lot as they turn (a laptop's screen), which failed the check with nothing to mix up.
+        val alone = (kind != Kind.OBJECT || chosenLabel != "object") && othersInView() == 0
         val ok = gallerySize == 0 || s >= keepMatch() || alone
         if (gallerySize > 0 && s < keepMatch()) AppLog.d(TAG, "Check #$chosen: match %.2f%s".format(s, if (ok) ", low but nobody else around" else ""))
         if (verifyPending) {
