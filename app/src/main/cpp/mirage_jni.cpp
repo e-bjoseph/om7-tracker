@@ -23,7 +23,7 @@ JNIEXPORT jint JNICALL FN(nativeLoad)(JNIEnv* env, jclass, jbyteArray data, jint
     cactus_set_threads(threads);
     jsize n = env->GetArrayLength(data);
     jbyte* p = env->GetByteArrayElements(data, nullptr);
-    int r = cactus_load(reinterpret_cast<const char*>(p), static_cast<uint64_t>(n));
+    int r = cactus_load(reinterpret_cast<const unsigned char*>(p), static_cast<uint64_t>(n));
     env->ReleaseByteArrayElements(data, p, JNI_ABORT);
     if (r < 0) return r;
     return (cactus_models() & 4) ? 0 : -100; // 4 = a Mirage vision model is loaded
