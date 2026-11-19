@@ -40,6 +40,9 @@ class SubjectTracker(private val context: Context, private val settings: Setting
     @Volatile private var busy = false
     @Volatile private var workerBusy = false
     private var bitmap: Bitmap? = null
+
+    /** The latest upright tracker image (360×640-ish), for on-demand models like Mirage. */
+    fun snapshot(): Bitmap? = bitmap
     private var workBitmap: Bitmap? = null
     private val results = ConcurrentLinkedQueue<Result>()
 

@@ -30,7 +30,6 @@ jobs:
           key: yolo11n-litert-fp32-320-v4
 
       - uses: actions/setup-python@v5
-        if: steps.yolo-cache.outputs.cache-hit != 'true'
         with:
           python-version: '3.11'
 
@@ -45,6 +44,33 @@ jobs:
           yolo export model=yolo11n.pt format=litert imgsz=320
           find . -name "*.tflite" -exec ls -la {} \;
           cp "$(find . -name '*.tflite' | head -1)" $GITHUB_WORKSPACE/app/src/main/assets/models/yolo11n_float16.tflite
+
+      # Mirage (Cactus): the Android engine library + header, and the model weights, from the pinned release.
+      - name: Cache Mirage
+        id: mirage-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/src/main/cpp/cactus
+            app/src/main/assets/models/mirage.cact
+          key: mirage-cactus-4.1.4-v1
+
+      - name: Fetch Mirage
+        if: steps.mirage-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          pip install --quiet cactus-compute huggingface_hub
+          python - <<'PY'
+          import os, shutil
+          from cactus.agent import fetch
+          os.makedirs("app/src/main/cpp/cactus", exist_ok=True)
+          for p in fetch.download_platform("android-arm64", "/tmp/cactus"):
+              if p.endswith((".a", ".h")): shutil.copy(p, "app/src/main/cpp/cactus/")
+          w = fetch.fetch_weights("mirage", "/tmp/cactus/w")
+          os.makedirs("app/src/main/assets/models", exist_ok=True)
+          shutil.copy(w, "app/src/main/assets/models/mirage.cact")
+          PY
+          ls -la app/src/main/cpp/cactus app/src/main/assets/models
 
       - name: Build debug APK and run unit tests
         env:

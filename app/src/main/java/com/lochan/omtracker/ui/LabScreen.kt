@@ -245,6 +245,7 @@ fun LabScreen(vm: MainViewModel, onBack: () -> Unit) {
                     val setup = ui.buttonSetup
                     if (!om7 && setup?.running != true) TextButton(onClick = { vm.setupButtons() }) { Text("Set up buttons") }
                     if (om7 && setup?.running != true) TextButton(onClick = { vm.zoomSliderTest() }) { Text("Zoom slider test (40 s)") }
+                    TextButton(onClick = { vm.mirageTest() }) { Text("Mirage test") }
                     TextButton(onClick = { vm.lensTest() }) { Text("Lens + HDR test") }
                     setup?.let { st ->
                         Text(st.prompt, color = Warn, fontSize = 15.sp, fontWeight = FontWeight.Bold)

@@ -15,10 +15,15 @@ android {
         applicationId = "com.lochan.omtracker"
         minSdk = 29
         targetSdk = 35
-        versionCode = 35
-        versionName = "0.9.6"
+        versionCode = 36
+        versionName = "0.10.0"
         ndk { abiFilters += listOf("arm64-v8a") }
+        externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_shared") } }
     }
+
+    // Mirage (Cactus engine): a small JNI library around the prebuilt libcactus.a (see app/src/main/cpp).
+    ndkVersion = "28.2.13676358"
+    externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt") } }
 
     // A fixed debug key, so every GitHub build can install over the previous one.
     signingConfigs {
@@ -52,7 +57,7 @@ android {
         buildConfig = true
     }
 
-    androidResources { noCompress.addAll(listOf("tflite", "task", "onnx")) }
+    androidResources { noCompress.addAll(listOf("tflite", "task", "onnx", "cact")) }
 
     packaging {
         jniLibs {

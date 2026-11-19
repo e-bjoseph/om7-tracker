@@ -17,3 +17,5 @@ app/src/main/assets/models/mobilenet_v3_small.tflite
 app/src/main/assets/models/pose_landmarker_lite.task
 app/src/main/assets/models/efficientdet_lite0_fp16.tflite
 app/src/main/assets/models/yolo11n_float16.tflite
+app/src/main/cpp/cactus/
+app/src/main/assets/models/mirage.cact

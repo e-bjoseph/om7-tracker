@@ -44,6 +44,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -170,6 +171,7 @@ fun CameraScreen(vm: MainViewModel, hasCamera: Boolean, onRequestPermissions: ()
         ui.busyText?.let { Box(Modifier.align(Alignment.Center).offset(y = 90.dp)) { StatusChip(it, dot = Warn) } }
         ui.message?.let { Box(Modifier.align(if (landscape) Alignment.BottomCenter else Alignment.Center).padding(bottom = if (landscape) 24.dp else 0.dp).offset(y = if (landscape) 0.dp else 150.dp)) { StatusChip(it, fill = GlassFillStrong) } }
         if (showLive) LiveSheet(vm, Modifier.align(Alignment.Center)) { showLive = false }
+        if (ui.showFind) FindSheet(vm, Modifier.align(Alignment.Center))
         if (ui.showSettings) SettingsPanel(vm, settings, onClose = { vm.showSettings(false) })
     }
 }
@@ -479,6 +481,7 @@ private fun MoreTray(vm: MainViewModel, ui: MainViewModel.UiState, vertical: Boo
         { m -> ToolTile("Centre", false, m, "Recentre the gimbal", onClick = { vm.recenter() }) { iconCentre(it) } },
         { m -> ToolTile("Stick", ui.showJoystick, m, "On-screen joystick", onClick = { vm.toggleJoystick() }) { iconStick(it) } },
         { m -> ToolTile("Lens", false, m, "Next lens", onClick = { vm.cycleLens() }) { iconLens(it) } },
+        { m -> ToolTile("Find", ui.showFind, m, "Find and track something by name", onClick = { vm.showFind(true) }) { iconTarget(it) } },
     )
     if (vertical) Column(Modifier.glass(RoundedCornerShape(22.dp)).padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { items.forEach { it(Modifier.width(96.dp)) } }
     else Row(Modifier.fillMaxWidth().glass(RoundedCornerShape(22.dp)).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) { items.forEach { it(Modifier.weight(1f)) } }
@@ -613,6 +616,29 @@ private fun Teleprompter(settings: AppSettings, recording: Boolean, modifier: Mo
 
 
 /** Live view card: QR code of the page's link, the link, who's watching, and a stop button. */
+/** "Track by name": type what to follow; Mirage finds it in the picture. */
+@Composable
+private fun FindSheet(vm: MainViewModel, modifier: Modifier) {
+    var text by remember { mutableStateOf("") }
+    Column(
+        modifier.padding(16.dp).widthIn(max = 420.dp).fillMaxWidth().glass(RoundedCornerShape(24.dp), GlassFillStrong).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("Track by name", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text("Type what to follow, like \"red mug\", \"guitar\" or \"dog\". Mirage finds it, then tracking takes over and looks for it again if it's lost.", color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp)
+        androidx.compose.material3.OutlinedTextField(
+            value = text, onValueChange = { text = it }, singleLine = true, label = { Text("What to track") },
+            modifier = Modifier.fillMaxWidth(),
+            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
+            keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = { vm.trackByName(text) }),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ToolTile("Cancel", false, Modifier.weight(1f), onClick = { vm.showFind(false) }) { iconClose(it) }
+            ToolTile("Find", true, Modifier.weight(1f), "Find and track", onClick = { vm.trackByName(text) }) { iconTarget(it) }
+        }
+    }
+}
+
 @Composable
 private fun LiveSheet(vm: MainViewModel, modifier: Modifier, onClose: () -> Unit) {
     val live by vm.liveView.state.collectAsStateWithLifecycle()

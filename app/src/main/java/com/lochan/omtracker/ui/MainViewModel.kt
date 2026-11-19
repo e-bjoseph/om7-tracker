@@ -108,6 +108,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val showSettings: Boolean = false,
         val showPro: Boolean = false,
         val showJoystick: Boolean = false,
+        val showFind: Boolean = false,
         val adjustFraming: Boolean = false,
         val tracking: Boolean = false,
         val countdown: Int = 0,
@@ -171,6 +172,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { watchHeat() }
         viewModelScope.launch { meterOnSubject() }
         engine.onLensWanted = { key, _ -> _ui.update { it.copy(lensKey = key) } }
+        mirageRecovery()
         viewModelScope.launch { settings.flow.collect { com.lochan.omtracker.tracking.Detectors.preferYolo = it.yolo } }
         viewModelScope.launch {
             settings.flow.collect { s ->
@@ -399,6 +401,75 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ---------------------------------------------------------------- tracking
+
+    // ---------------------------------------------------------------- Mirage: find and track things by name
+
+    val mirage = com.lochan.omtracker.tracking.Mirage(app)
+    /** What was asked for by name; Mirage looks for it again whenever tracking loses it. */
+    @Volatile private var mirageName: String? = null
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+
+    fun showFind(on: Boolean) = _ui.update { it.copy(showFind = on) }
+
+    /** "Track the red mug": Mirage finds it in the current picture, then the fast trackers take over. */
+    fun trackByName(name: String) {
+        val wanted = name.trim()
+        if (wanted.isEmpty()) return
+        showFind(false)
+        val bmp = tracker.snapshot() ?: run { toast("No camera picture yet"); return }
+        if (!mirage.available) { toast("Mirage isn't in this build: ${mirage.state}"); return }
+        toast("Looking for \"$wanted\"…")
+        mirage.find(bmp, listOf(wanted)) { found ->
+            main.post {
+                if (found == null) { toast("Mirage failed: ${mirage.state}"); return@post }
+                val hit = com.lochan.omtracker.tracking.Mirage.pick(found, wanted)
+                AppLog.i("Mirage", "Find \"$wanted\" in ${mirage.lastMs} ms: ${found.joinToString { it.name }} → ${hit?.name ?: "none"}")
+                if (hit == null) {
+                    toast(if (found.isEmpty()) "Didn't find \"$wanted\"" else "No \"$wanted\". I see: ${found.take(5).joinToString { it.name }}")
+                    return@post
+                }
+                mirageName = wanted
+                tracker.boxAt(hit.box.l, hit.box.t, hit.box.r, hit.box.b)
+                _ui.update { it.copy(tracking = true) }
+                toast("Tracking ${hit.name} (found in ${mirage.lastMs} ms)")
+            }
+        }
+    }
+
+    /** Lab test: what Mirage sees in the current picture, and how long it takes. */
+    fun mirageTest() {
+        val bmp = tracker.snapshot() ?: run { toast("No camera picture yet"); return }
+        if (!mirage.available) { toast("Mirage isn't in this build: ${mirage.state}"); AppLog.w("Mirage", "Test: ${mirage.state}"); return }
+        toast("Mirage test running…")
+        mirage.find(bmp) { found ->
+            val msg = if (found == null) "Mirage test failed: ${mirage.state}"
+            else "Mirage test: ${mirage.lastMs} ms on ${bmp.width}x${bmp.height}, ${found.size} things: " + found.joinToString { "%s (%.2f,%.2f %.2fx%.2f)".format(it.name, it.box.cx, it.box.cy, it.box.w, it.box.h) }
+            AppLog.i("Mirage", msg)
+            main.post { toast(if (found == null) msg else "Mirage: ${mirage.lastMs} ms, saw ${found.take(4).joinToString { it.name }}") }
+        }
+    }
+
+    /** While tracking something found by name: if it's lost, Mirage looks for it every couple of seconds. */
+    private fun mirageRecovery() = viewModelScope.launch {
+        while (true) {
+            kotlinx.coroutines.delay(2500)
+            val name = mirageName ?: continue
+            if (!_ui.value.tracking) { mirageName = null; continue }
+            val st = tracker.state.value.status
+            if (st != TrackStatus.LOST && st != TrackStatus.SEARCHING) continue
+            val bmp = tracker.snapshot() ?: continue
+            if (mirage.busy) continue
+            mirage.find(bmp, listOf(name)) { found ->
+                val hit = found?.let { com.lochan.omtracker.tracking.Mirage.pick(it, name) } ?: return@find
+                main.post {
+                    if (mirageName == name && tracker.state.value.status != TrackStatus.TRACKING) {
+                        AppLog.i("Mirage", "Found \"$name\" again in ${mirage.lastMs} ms")
+                        tracker.boxAt(hit.box.l, hit.box.t, hit.box.r, hit.box.b)
+                    }
+                }
+            }
+        }
+    }
 
     fun toggleTracking() {
         val on = !tracker.enabled

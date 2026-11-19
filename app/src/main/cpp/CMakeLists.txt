@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.22)
+project(mirage_jni C CXX)
+
+# libcactus.a + cactus.h come from the Cactus engine release (downloaded by CI into cactus/).
+set(CACTUS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/cactus)
+if(EXISTS ${CACTUS_DIR}/libcactus.a AND EXISTS ${CACTUS_DIR}/cactus.h)
+    add_library(cactus STATIC IMPORTED)
+    set_target_properties(cactus PROPERTIES IMPORTED_LOCATION ${CACTUS_DIR}/libcactus.a)
+    add_library(mirage_jni SHARED mirage_jni.cpp)
+    target_include_directories(mirage_jni PRIVATE ${CACTUS_DIR})
+    target_compile_definitions(mirage_jni PRIVATE HAVE_CACTUS=1)
+    target_link_libraries(mirage_jni cactus log android m dl)
+    target_link_options(mirage_jni PRIVATE -Wl,--exclude-libs,ALL)
+else()
+    message(WARNING "Cactus engine not found: building Mirage as a stub")
+    add_library(mirage_jni SHARED mirage_jni.cpp)
+    target_link_libraries(mirage_jni log)
+endif()
