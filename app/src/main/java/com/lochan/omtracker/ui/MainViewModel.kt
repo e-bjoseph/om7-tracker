@@ -80,7 +80,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val tracker = SubjectTracker(app, settings)
     private val joystick = JoystickSource(settings)
     private val script = ScriptSource()
-    val trackingCtl = TrackingController(tracker, gimbal, settings, { engine.tanHalfLong() }, { buttons.stick() })
+    val trackingCtl = TrackingController(tracker, gimbal, settings, { engine.tanHalfLong() }, {
+        // While tracking, the gimbal's stick and the app/web joystick slide the framing instead of moving the gimbal.
+        val g = buttons.stick()
+        (g.first + framingJoyX).coerceIn(-1f, 1f) to (g.second + framingJoyY).coerceIn(-1f, 1f)
+    })
+    @Volatile private var framingJoyX = 0f
+    @Volatile private var framingJoyY = 0f
     private val dolly = DollyZoom(engine)
     val thermal = ThermalWatch(app)
 
@@ -122,7 +128,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var lastNudge: Pair<Float, Float>? = null
 
     /** Wi-Fi live view: a page any browser on the same Wi-Fi/hotspot can open, with remote buttons. */
-    val liveView = com.lochan.omtracker.stream.LiveView(app, engine.processor, { x, y -> setJoystick(x, y) }) { cmd ->
+    val liveView = com.lochan.omtracker.stream.LiveView(app, engine.processor, { x, y -> setJoystick(x, y, mirrored = false) }) { cmd ->
         android.os.Handler(android.os.Looper.getMainLooper()).post {
             AppLog.i("LiveView", "Remote: $cmd")
             when (cmd) {
@@ -421,6 +427,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** A box dragged on the preview: track that area (frame coordinates, 0–1). */
+    fun onPreviewBox(l: Float, t: Float, r: Float, b: Float) {
+        tracker.boxAt(l, t, r, b)
+        _ui.update { it.copy(tracking = true) }
+        toast("Tracking the area you drew")
+    }
+
     fun onPreviewLongPress(nx: Float, ny: Float) {
         tracker.tapAt(nx, ny)
         _ui.update { it.copy(tracking = true) }
@@ -452,8 +465,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- gimbal
 
-    fun setJoystick(x: Float, y: Float) {
-        joystick.x = x
+    /**
+     * [mirrored]: the stick sits over a mirrored picture (the phone's own selfie preview), so left/right is
+     * flipped to match what you see. The web page shows the true, unmirrored picture: no flip there.
+     */
+    fun setJoystick(x: Float, y: Float, mirrored: Boolean = true) {
+        val flip = mirrored && _ui.value.lensFacing == CameraSelector.LENS_FACING_FRONT
+        val fx = if (flip) -x else x
+        if (_ui.value.tracking && tracker.state.value.status != TrackStatus.IDLE) {
+            framingJoyX = fx
+            framingJoyY = y
+            joystick.x = 0f
+            joystick.y = 0f
+            return
+        }
+        framingJoyX = 0f
+        framingJoyY = 0f
+        joystick.x = fx
         joystick.y = y
     }
 

@@ -147,6 +147,8 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
     // ---------------------------------------------------------------- binding
 
     fun bind(owner: LifecycleOwner, previewView: PreviewView, mode: CaptureMode, lensFacing: Int, lensKey: String? = null) {
+        lastBind = { bind(owner, previewView, mode, lensFacing, lensKey) }
+        hookLifecycle(owner)
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
             try {
@@ -801,12 +803,51 @@ class CameraEngine(private val context: Context, private val settings: SettingsS
         return all.filter { it.hidden } + all.filter { !it.hidden }.take(1)
     }
 
+    // ---- the direct camera path isn't run by CameraX, so it follows the app's lifecycle itself: closed when the
+    // app goes to the background (Android takes the camera away anyway), reopened when it comes back.
+    private var lastBind: (() -> Unit)? = null
+    private var hooked: LifecycleOwner? = null
+    private var directDropped = false
+    private var reopenTries = 0
+
+    private fun hookLifecycle(owner: LifecycleOwner) {
+        if (hooked === owner) return
+        hooked = owner
+        owner.lifecycle.addObserver(androidx.lifecycle.LifecycleEventObserver { _, e ->
+            when (e) {
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> if (direct != null) {
+                    if (state.value.recording) stopRecording()
+                    direct?.close()
+                    direct = null
+                    directDropped = true
+                    AppLog.i(TAG, "App in background: lens closed")
+                }
+                androidx.lifecycle.Lifecycle.Event.ON_START -> if (directDropped) {
+                    directDropped = false
+                    reopenTries = 0
+                    AppLog.i(TAG, "App back: reopening the lens")
+                    lastBind?.invoke()
+                }
+                else -> {}
+            }
+        })
+    }
+
+    /** The lens was taken away (another app, the system) while we're on screen: reopen it, a few times at most. */
+    private fun onDirectLost(msg: String) {
+        AppLog.e(TAG, msg)
+        mainExecutor.execute {
+            val visible = hooked?.lifecycle?.currentState?.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) == true
+            if (!visible) { directDropped = true; return@execute }
+            if (reopenTries++ < 3) {
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ lastBind?.invoke() }, 800L * reopenTries)
+            } else state.update { it.copy(error = msg) }
+        }
+    }
+
     private fun bindDirect(lens: Lens, mode: CaptureMode) {
         camera = null
-        val d = try { DirectCamera(context, lens.cameraId, processor, mode.isPhoto) { msg ->
-            AppLog.e(TAG, msg)
-            mainExecutor.execute { state.update { it.copy(error = msg) } }
-        } } catch (t: Throwable) {
+        val d = try { DirectCamera(context, lens.cameraId, processor, mode.isPhoto) { msg -> onDirectLost(msg) } } catch (t: Throwable) {
             state.update { it.copy(bound = false, error = "Lens error: ${t.message}") }
             return
         }

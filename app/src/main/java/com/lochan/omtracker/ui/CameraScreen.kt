@@ -12,6 +12,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -194,11 +197,54 @@ private fun PreviewOverlay(vm: MainViewModel, ui: MainViewModel.UiState, target:
         val hPx = constraints.maxHeight.toFloat()
         val mapper = remember(wPx, hPx, aspect, mirror) { PreviewMapper(wPx, hPx, aspect, mirror) }
         val adjust = ui.adjustFraming
+        var sel by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+        val view = androidx.compose.ui.platform.LocalView.current
         Canvas(
             Modifier
                 .fillMaxSize()
-                .pointerInput(mapper) {
-                    detectTransformGestures { _, _, zoom, _ -> if (zoom != 1f) vm.engine.zoomBy(zoom) }
+                // One finger dragged: draw a box to track (like DJI Mimo). Two fingers: pinch to zoom.
+                .pointerInput(mapper, adjust) {
+                    if (adjust) return@pointerInput
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val start = down.position
+                        var drawing = false
+                        var pinched = false
+                        do {
+                            val ev = awaitPointerEvent()
+                            val pressed = ev.changes.filter { it.pressed }
+                            if (pressed.size >= 2) {
+                                pinched = true
+                                drawing = false
+                                sel = null
+                                val z = ev.calculateZoom()
+                                if (z != 1f) vm.engine.zoomBy(z)
+                                ev.changes.forEach { it.consume() }
+                            } else if (pressed.size == 1 && !pinched) {
+                                val p = pressed[0].position
+                                if (!drawing && (p - start).getDistance() > viewConfiguration.touchSlop * 2f) {
+                                    drawing = true
+                                    Feel.tick(view)
+                                }
+                                if (drawing) {
+                                    sel = androidx.compose.ui.geometry.Rect(minOf(start.x, p.x), minOf(start.y, p.y), maxOf(start.x, p.x), maxOf(start.y, p.y))
+                                    pressed[0].consume()
+                                }
+                            }
+                        } while (ev.changes.any { it.pressed })
+                        val box = sel
+                        sel = null
+                        if (drawing && box != null && box.width > 24f && box.height > 24f) {
+                            val rr = mapper.rect
+                            fun inside(o: Offset) = Offset(o.x.coerceIn(rr.left, rr.right - 1f), o.y.coerceIn(rr.top, rr.bottom - 1f))
+                            val a = mapper.toFrame(inside(box.topLeft))
+                            val b = mapper.toFrame(inside(box.bottomRight))
+                            if (a != null && b != null) {
+                                Feel.confirm(view)
+                                vm.onPreviewBox(minOf(a.x, b.x), minOf(a.y, b.y), maxOf(a.x, b.x), maxOf(a.y, b.y))
+                            }
+                        }
+                    }
                 }
                 .pointerInput(mapper, adjust) {
                     if (adjust) {
@@ -215,6 +261,10 @@ private fun PreviewOverlay(vm: MainViewModel, ui: MainViewModel.UiState, target:
         ) {
             val r = mapper.rect
             val thin = 1.dp.toPx()
+            sel?.let { b ->
+                drawRect(Accent.copy(alpha = 0.18f), b.topLeft, b.size)
+                drawRect(Accent, b.topLeft, b.size, style = Stroke(2.dp.toPx(), pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(14f, 10f))))
+            }
             if (settings.grid) {
                 for (i in 1..2) {
                     val x = r.left + r.width * i / 3f

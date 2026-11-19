@@ -163,6 +163,12 @@ class SubjectTracker(private val context: Context, private val settings: Setting
         enabled = true
     }
 
+    /** Box drawn on the screen (like DJI Mimo): track exactly that area, whatever it is. Frame coords 0–1. */
+    fun boxAt(l: Float, t: Float, r: Float, b: Float) {
+        tapRequest = floatArrayOf(l, t, r, b)
+        enabled = true
+    }
+
     /** Palm gesture: lock onto the person showing it. */
     fun lockOnPersonAt(x: Float, y: Float) {
         palmRequest = floatArrayOf(x, y)
@@ -662,6 +668,11 @@ class SubjectTracker(private val context: Context, private val settings: Setting
     private fun select(r: Result, cfg: AppSettings) {
         val j = r.job
         val p = j.tap ?: j.palm ?: return
+        if (p.size == 4) { // a drawn box: that area is the subject, no detector needed
+            start(Kind.OBJECT, Det(NRect(p[0], p[1], p[2], p[3]).clamp(), "object", 0.5f), j)
+            if (status == TrackStatus.IDLE) startSearch(cfg)
+            return
+        }
         val dets = if (j.palm != null) r.objects.orEmpty().filter { it.label == "person" } else r.objects.orEmpty()
         val hit = dets.filter { it.box.contains(p[0], p[1]) && it.score >= 0.4f }.minByOrNull { it.box.w * it.box.h }
         when {

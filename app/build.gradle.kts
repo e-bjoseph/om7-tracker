@@ -15,8 +15,8 @@ android {
         applicationId = "com.lochan.omtracker"
         minSdk = 29
         targetSdk = 35
-        versionCode = 34
-        versionName = "0.9.5"
+        versionCode = 35
+        versionName = "0.9.6"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 

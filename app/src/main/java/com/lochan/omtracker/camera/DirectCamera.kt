@@ -100,7 +100,7 @@ class DirectCamera(
                         AppLog.i(TAG, "Lens $id open, stream ${size.width}x${size.height}, distortion correction modes ${if (Build.VERSION.SDK_INT >= 28) chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)?.joinToString() else "-"}")
                         startSession(null)
                     }
-                    override fun onDisconnected(d: CameraDevice) { d.close(); device = null }
+                    override fun onDisconnected(d: CameraDevice) { d.close(); device = null; if (!closed) onError("Lens $id disconnected") }
                     override fun onError(d: CameraDevice, e: Int) { d.close(); device = null; onError("Lens $id error $e") }
                 }, handler)
             } catch (t: Throwable) {
