@@ -6,22 +6,20 @@ jobs:
     steps:
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
-      - name: Fetch Cactus Android engine and Mirage weights
+      - name: Run Mirage on a sample photo
         run: |
-          pip install --quiet cactus-compute huggingface_hub
+          pip install --quiet cactus-compute huggingface_hub pillow
+          curl -sSL -o /tmp/bus.jpg https://ultralytics.com/images/bus.jpg
           python - <<'PY'
-          import os, json
+          import json, time
           from cactus.agent import fetch
-          m = fetch._manifest()
-          print("version", m.get("version"))
-          for k in sorted(m["files"]):
-              if k.startswith("android-arm64/") or "include" in k or k.endswith(".h"):
-                  print(k, m["files"][k]["size"])
-          out = fetch.download_platform("android-arm64", "/tmp/c")
-          print(out)
-          w = fetch.fetch_weights("mirage", "/tmp/c/w")
-          print(w, os.path.getsize(w))
+          print(open(fetch.download_platform("android-arm64", "/tmp/c")[1]).read())
+          from cactus import Mirage
+          m = Mirage()
+          for opts in ({"sections": ["objects"], "fields": ["bbox"], "max_objects": 10}, {"sections": ["objects"]}):
+              t = time.time(); r = m.describe("/tmp/bus.jpg", options=opts); dt = time.time() - t
+              print("OPTIONS", opts, "ms", int(dt * 1000)); print(json.dumps(r)[:3000])
+          from PIL import Image
+          im = Image.open("/tmp/bus.jpg").convert("RGB").resize((360, 640))
+          t = time.time(); r = m.describe(im.tobytes(), width=360, height=640, options={"sections": ["objects"], "fields": ["bbox"]}, keywords=["bus", "person"]); print("RAW 360x640 ms", int((time.time()-t)*1000)); print(json.dumps(r)[:2000])
           PY
-          ls -la /tmp/c/android-arm64 || true
-          for f in /tmp/c/android-arm64/*; do file "$f"; done
-          for f in /tmp/c/android-arm64/*.so /tmp/c/android-arm64/*.a; do [ -f "$f" ] && (nm -D --defined-only "$f" 2>/dev/null || nm --defined-only "$f" 2>/dev/null) | grep -E " T cactus_" | head -30; done
