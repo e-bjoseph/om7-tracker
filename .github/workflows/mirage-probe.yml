@@ -1,0 +1,27 @@
+name: Mirage probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - name: Fetch Cactus Android engine and Mirage weights
+        run: |
+          pip install --quiet cactus-compute huggingface_hub
+          python - <<'PY'
+          import os, json
+          from cactus.agent import fetch
+          m = fetch._manifest()
+          print("version", m.get("version"))
+          for k in sorted(m["files"]):
+              if k.startswith("android-arm64/") or "include" in k or k.endswith(".h"):
+                  print(k, m["files"][k]["size"])
+          out = fetch.download_platform("android-arm64", "/tmp/c")
+          print(out)
+          w = fetch.fetch_weights("mirage", "/tmp/c/w")
+          print(w, os.path.getsize(w))
+          PY
+          ls -la /tmp/c/android-arm64 || true
+          for f in /tmp/c/android-arm64/*; do file "$f"; done
+          for f in /tmp/c/android-arm64/*.so /tmp/c/android-arm64/*.a; do [ -f "$f" ] && (nm -D --defined-only "$f" 2>/dev/null || nm --defined-only "$f" 2>/dev/null) | grep -E " T cactus_" | head -30; done
