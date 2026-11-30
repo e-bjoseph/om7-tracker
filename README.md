@@ -1,5 +1,18 @@
 # OM Tracker
 
+**An open-source camera app for the DJI Osmo Mobile 7, with AI subject tracking.** Talks to the gimbal directly over Bluetooth, no DJI Mimo needed.
+
+<!-- Add a demo GIF or screenshots here: ![demo](docs/demo.gif) -->
+
+- 4K30 HEVC video and photos, with all your phone's lenses
+- Tracks people, faces and objects (YOLO on the GPU, NanoTrack), 25-30 fps
+- Drag a box on screen to track anything, or type a name ("red mug") with Mirage
+- Gimbal joystick, trigger, switch and zoom slider all work; the joystick sets framing while tracking
+- Live view on another phone or laptop over Wi-Fi, with a QR code, a web joystick and remote controls
+- Glass-style UI, MIT licensed
+
+Built and tested on a **Nothing Phone (3a)**; other Android phones may work. It reuses the community's protocol research (see Credits).
+
 A camera app for the **DJI Osmo Mobile 7** on a **Nothing Phone (3a)**: 4K recording with subject tracking, plus most of what DJI Mimo's camera does. It talks to the gimbal directly over Bluetooth using DJI's DUML protocol, as reverse-engineered by the community (see Credits).
 
 > Unofficial. Not made or supported by DJI. Only motion commands are ever sent; calibration, settings writes, resets and firmware commands are blocked in code (`GimbalCmd.check`).
