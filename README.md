@@ -92,3 +92,8 @@ These come from other Osmo models and may differ on the OM 7 (non-P). Gimbal Lab
 ## Credits
 
 Protocol work by [alkersan/om-research](https://github.com/alkersan/om-research), [shaun-xenon/osmo-remote](https://github.com/shaun-xenon/osmo-remote), [reallycrazy/OsmoMobileControlPC](https://github.com/reallycrazy/OsmoMobileControlPC), [yigitkonur/lib-osmo-ble](https://github.com/yigitkonur/lib-osmo-ble) and [xaionaro/reverse-engineering-dji](https://github.com/xaionaro/reverse-engineering-dji). Tracker models: [NanoTrack](https://github.com/HonglinChu/SiamTrackers) (Apache-2.0) and [MediaPipe](https://developers.google.com/mediapipe).
+
+## License
+
+Own code: MIT (`LICENSE`). Third-party components and models, including the
+Apache-2.0 and AGPL-3.0 ones, are listed in `THIRD_PARTY_NOTICES.md`.
