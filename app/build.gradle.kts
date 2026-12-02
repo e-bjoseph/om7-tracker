@@ -23,7 +23,10 @@ android {
 
     // Mirage (Cactus engine): a small JNI library around the prebuilt libcactus.a (see app/src/main/cpp).
     ndkVersion = "28.2.13676358"
-    externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt") } }
+    // Building without the NDK: drop a prebuilt libmirage_jni.so (e.g. from a release APK) into src/main/jniLibs/arm64-v8a.
+    if (!file("src/main/jniLibs/arm64-v8a/libmirage_jni.so").exists()) {
+        externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt") } }
+    }
 
     // A fixed debug key, so every GitHub build can install over the previous one.
     signingConfigs {
