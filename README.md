@@ -9,6 +9,7 @@
 - Drag a box on screen to track anything, or type a name ("red mug") with Mirage
 - Gimbal joystick, trigger, switch and zoom slider all work; the joystick sets framing while tracking
 - Live view on another phone or laptop over Wi-Fi, with a QR code, a web joystick and remote controls
+- Webcam output: the tracked picture as a plain 1080p H.264 stream for a computer, over USB or Wi-Fi
 - Glass-style UI, MIT licensed
 
 Built and tested on a **Nothing Phone (3a)**; other Android phones may work. It reuses the community's protocol research (see Credits).
@@ -64,6 +65,18 @@ If anything misbehaves: Gimbal Lab → **Export & share log**, and send the file
 | Portrait / landscape | Yes | Gimbal's switch button rotates the phone; the app follows |
 | Teleprompter, grid, histogram | Yes | Settings |
 | Story templates, LightCut editing, DJI cloud, Apple Watch | No | DJI services |
+
+## Webcam output
+
+Settings → **Webcam output** serves the camera picture as a plain H.264 stream (Annex B, no container) on TCP port 8081:
+always landscape, 1920×1080 at 12 Mbps (or 1280×720 with "Webcam in 1080p" off), and only encoded while a computer is
+connected. A phone held upright gets black bars left and right.
+
+- Over USB: `adb forward tcp:8081 tcp:8081`, then `ffplay -fflags nobuffer -f h264 tcp://127.0.0.1:8081`
+- Over Wi-Fi: `ffplay -fflags nobuffer -f h264 tcp://PHONE-IP:8081`
+- As a Linux webcam (v4l2loopback): `ffmpeg -f h264 -i tcp://127.0.0.1:8081 -pix_fmt yuv420p -f v4l2 /dev/videoN`
+
+Like the live view, the stream has no password: anyone on the same network can watch while the setting is on.
 
 ## How it works
 

@@ -157,6 +157,34 @@ class FrameProcessor : SurfaceProcessor {
         if (posted && android.os.Looper.myLooper() != handler.looper) done.await(1, java.util.concurrent.TimeUnit.SECONDS)
     }
 
+    // ---- Webcam output: the upright picture into an H.264 encoder's surface, every frame, while a computer is connected
+
+    private var webcamWin: Surface? = null
+    private var webcamEs: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var webcamW = 0
+    private var webcamH = 0
+    @Volatile var webcamActive = false
+
+    /** Sets (or with null, removes) the webcam encoder's surface. Waits for the GL thread like [setStreamOutput]. */
+    fun setWebcamOutput(surface: Surface?, w: Int, h: Int) {
+        val done = java.util.concurrent.CountDownLatch(1)
+        val posted = handler.post {
+            try {
+                if (webcamEs != EGL14.EGL_NO_SURFACE) { egl?.releaseSurface(webcamEs); webcamEs = EGL14.EGL_NO_SURFACE }
+                webcamWin = surface
+                webcamW = w
+                webcamH = h
+            } finally { done.countDown() }
+        }
+        if (posted && android.os.Looper.myLooper() != handler.looper) done.await(1, java.util.concurrent.TimeUnit.SECONDS)
+    }
+
+    private fun drawWebcam(e: EglCore, inp: Input) {
+        val win = webcamWin ?: return
+        if (webcamEs == EGL14.EGL_NO_SURFACE) webcamEs = e.createWindowSurface(win)
+        drawUpright(e, inp, webcamEs, webcamW, webcamH)
+    }
+
     private fun drawStream(e: EglCore, inp: Input) {
         val win = streamWin ?: return
         if (streamEs == EGL14.EGL_NO_SURFACE) streamEs = e.createWindowSurface(win)
@@ -267,6 +295,9 @@ class FrameProcessor : SurfaceProcessor {
         // Live view at 24 fps (every 5th camera frame skipped) and only while someone watches.
         if (streamWin != null && streamActive && (streamCount++ % 5L) != 4L) {
             try { drawStream(e, inp) } catch (t: Throwable) { AppLog.w("GL", "Live view frame failed", t); streamWin = null }
+        }
+        if (webcamWin != null && webcamActive) {
+            try { drawWebcam(e, inp) } catch (t: Throwable) { AppLog.w("GL", "Webcam frame failed", t); webcamWin = null }
         }
         val sink = analysisSink
         if (sink != null && !sink.isBusy()) {

@@ -61,6 +61,8 @@ fun SettingsPanel(vm: MainViewModel, s: AppSettings, onClose: () -> Unit) {
             item { Choice("Resolution", VideoPreset.entries.toList(), s.video, { it.label }) { v -> set { it.copy(video = v) } } }
             item { Toggle("Live view over Wi-Fi", "Watch and control from another phone or laptop: open the link shown on the camera screen in any browser on the same Wi-Fi or this phone's hotspot", s.liveView) { v -> set { it.copy(liveView = v) } } }
             item { Toggle("Live view in 1080p", "Sharper, a little more delay and heat (off = 720p)", s.liveViewHd) { v -> set { it.copy(liveViewHd = v, liveView = false) } } }
+            item { Toggle("Webcam output", "Use this phone as a computer's webcam, over the USB cable or Wi-Fi: a plain H.264 stream on port 8081 (see the README)", s.webcam) { v -> set { it.copy(webcam = v) } } }
+            item { Toggle("Webcam in 1080p", "Off = 720p: less heat, softer picture", s.webcamHd) { v -> set { it.copy(webcamHd = v, webcam = false) } } }
             item { Toggle("Better object detection (YOLO11n)", "Newer detector for things that aren't people. Runs on the GPU; off = the old EfficientDet", s.yolo) { v -> set { it.copy(yolo = v) } } }
             item { Toggle("HEVC video (H.265)", "Sharper video at the same file size. Records through the direct camera path", s.hevc) { v -> set { it.copy(hevc = v) } } }
             item { Toggle("Night photo", "Phone's own Night mode in Photo (main lens). Tracking pauses while it's on.", s.nightPhoto) { v -> set { it.copy(nightPhoto = v) } } }

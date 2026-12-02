@@ -354,6 +354,9 @@ private fun TopBar(
             val live by vm.liveView.state.collectAsStateWithLifecycle()
             if (live.running) StatusChip("Live · ${live.url?.removePrefix("http://")}" + if (live.viewers > 0) " · ${live.viewers} watching" else "", dot = if (live.viewers > 0) RecRed else Ok)
             live.error?.let { StatusChip(it, fill = Danger.copy(alpha = 0.85f)) }
+            val webcam by vm.webcam.state.collectAsStateWithLifecycle()
+            if (webcam.running) StatusChip(if (webcam.clients > 0) "Webcam · on air" else "Webcam · waiting for the computer", dot = if (webcam.clients > 0) RecRed else Ok)
+            webcam.error?.let { StatusChip(it, fill = Danger.copy(alpha = 0.85f)) }
             cam.error?.let { StatusChip(it, fill = Danger.copy(alpha = 0.85f)) }
             if (ui.crashed) StatusChip("Crash log ready", fill = Danger.copy(alpha = 0.85f), onClick = onOpenLab)
         }

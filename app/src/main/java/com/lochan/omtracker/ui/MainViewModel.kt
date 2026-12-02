@@ -142,6 +142,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Webcam output: the picture as plain H.264 on a TCP port, for a computer (USB or Wi-Fi). */
+    val webcam = com.lochan.omtracker.stream.WebcamStream(engine.processor)
+
     init {
         engine.processor.analysisSink = tracker
         tracker.headingAt = { t -> gimbal.headingAt(t) }
@@ -178,6 +181,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             settings.flow.collect { s ->
                 if (s.liveView && !liveView.state.value.running) liveView.start(maxKbps = if (s.liveViewHd) 6000 else 3000, width = if (s.liveViewHd) 1080 else 720, height = if (s.liveViewHd) 1920 else 1280)
                 else if (!s.liveView && liveView.state.value.running) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { liveView.stop() }
+            }
+        }
+        viewModelScope.launch {
+            settings.flow.map { it.webcam to it.webcamHd }.distinctUntilChanged().collect { (on, hd) ->
+                kotlinx.coroutines.withContext(Dispatchers.Default) {
+                    if (on && !webcam.state.value.running) { if (hd) webcam.start(1920, 1080, 12_000) else webcam.start(1280, 720, 6_000) }
+                    else if (!on && webcam.state.value.running) webcam.stop()
+                }
             }
         }
         viewModelScope.launch {
@@ -1253,6 +1264,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         liveView.stop()
+        webcam.stop()
         gimbal.removeSource(trackingCtl)
         gimbal.removeSource(joystick)
         gimbal.removeSource(script)
