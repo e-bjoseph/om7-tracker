@@ -172,6 +172,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (s == TrackStatus.LOST) AppLog.d("UI", "Tracking lost")
             }
         }
+        viewModelScope.launch {
+            gimbal.status.map { it.motorsOff }.distinctUntilChanged().collect { off ->
+                if (off) toast("The gimbal switched its motors off (overloaded or asleep). Press its switch button; if it keeps happening, rebalance the phone.")
+            }
+        }
         viewModelScope.launch { watchHeat() }
         viewModelScope.launch { meterOnSubject() }
         engine.onLensWanted = { key, _ -> _ui.update { it.copy(lensKey = key) } }

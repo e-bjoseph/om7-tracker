@@ -326,7 +326,7 @@ private fun TopBar(
     Column(modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val (gText, gDot) = when (gimbal.link.state) {
-                GimbalLink.State.READY -> "OM 7" to Ok
+                GimbalLink.State.READY -> if (gimbal.motorsOff) "Motors off" to Danger else "OM 7" to Ok
                 GimbalLink.State.CONNECTING, GimbalLink.State.SETTING_UP -> "Connecting" to Warn
                 else -> "No gimbal" to Color(0xFF9CA3AF)
             }
@@ -350,6 +350,7 @@ private fun TopBar(
                 }
                 StatusChip(label, dot = dot)
             }
+            if (gimbal.motorsOff) StatusChip("Gimbal motors are off · press its switch button", fill = Danger.copy(alpha = 0.85f))
             if (ui.adjustFraming) StatusChip("Drag to set where the subject sits", dot = Accent)
             val live by vm.liveView.state.collectAsStateWithLifecycle()
             if (live.running) StatusChip("Live · ${live.url?.removePrefix("http://")}" + if (live.viewers > 0) " · ${live.viewers} watching" else "", dot = if (live.viewers > 0) RecRed else Ok)

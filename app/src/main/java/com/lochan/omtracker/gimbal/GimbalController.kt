@@ -48,6 +48,8 @@ class GimbalController(
         val txFrames: Long = 0,
         val crcErrors: Long = 0,
         val writeFailures: Long = 0,
+        /** The gimbal has switched its motors off (overload cut-out, or put to sleep): it ignores commands until a button on it is pressed. */
+        val motorsOff: Boolean = false,
     )
 
     private val sources = CopyOnWriteArrayList<SpeedSource>()
@@ -324,6 +326,12 @@ class GimbalController(
         if (link.isReady) send(GimbalCmd.SET, GimbalCmd.SPEED, GimbalCmd.speed(0f, 0f, 0f, 0.1f), checked = false)
     }
 
+    // OM 7, seen on one unit (3 Dec 2026): bit 0x80 of the status mode byte is set while the motors hold the phone
+    // (86) and clear while they are off and the phone hangs limp (06). It cut out by itself about 35 s after a
+    // motor started straining (phone out of balance, a cable pulling). Two statuses in a row, so one odd byte doesn't warn.
+    @Volatile private var motorsOff = false
+    private var motorsOffSeen = 0
+
     private fun onBytes(bytes: ByteArray) {
         val list = synchronized(parser) { parser.feed(bytes) }
         for (f in list) {
@@ -370,6 +378,15 @@ class GimbalController(
         val isFlag = ((a.limitFlags ?: 0) and 0x80) != 0
         if (prev != null && wasFlag != isFlag) AppLog.w("Gimbal", "Status flag 0x80 turned ${if (isFlag) "ON (gimbal asleep/folded?)" else "off"}")
         if (prev != null && prev.modeByte != a.modeByte) AppLog.d("Gimbal", "Status mode byte %02X → %02X".format(prev.modeByte ?: 0, a.modeByte ?: 0))
+        if (a.fromQuat && a.modeByte != null) {
+            motorsOffSeen = if ((a.modeByte and 0x80) == 0) motorsOffSeen + 1 else 0
+            val off = motorsOffSeen >= 2
+            if (off != motorsOff) {
+                motorsOff = off
+                if (off) AppLog.w("Gimbal", "Motors are off (mode byte %02X): the gimbal ignores commands until its switch button is pressed".format(a.modeByte))
+                else AppLog.i("Gimbal", "Motors are back on")
+            }
+        }
         attitude = a
         correctHeading(a)
         pushCount++
@@ -393,6 +410,7 @@ class GimbalController(
             txFrames = tx.get(),
             crcErrors = parser.crcErrors,
             writeFailures = link.writeFailures.get(),
+            motorsOff = motorsOff && link.isReady,
         )
     }
 
