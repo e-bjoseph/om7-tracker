@@ -326,6 +326,8 @@ class GimbalController(
         if (link.isReady) send(GimbalCmd.SET, GimbalCmd.SPEED, GimbalCmd.speed(0f, 0f, 0f, 0.1f), checked = false)
     }
 
+    private val rawLast = HashMap<Long, String>()
+
     // OM 7, seen on one unit (3 Dec 2026): bit 0x80 of the status mode byte is set while the motors hold the phone
     // (86) and clear while they are off and the phone hangs limp (06). It cut out by itself about 35 s after a
     // motor started straining (phone out of balance, a cable pulling). Two statuses in a row, so one odd byte doesn't warn.
@@ -340,6 +342,11 @@ class GimbalController(
             if ((f.flags and 0x80) != 0) {
                 waiters.remove(f.seq)?.complete(f)
                 logReply(f)
+            }
+            // Debug (logcat only): every message whose content changed, except the 1 Hz status (logged as OMT/Stat).
+            if (!(f.cmdSet == GimbalCmd.SET && f.cmdId == GimbalCmd.PUSH)) {
+                val hex = f.payload.take(48).toByteArray().toHex()
+                if (rawLast.put(kindKey(f), hex) != hex) android.util.Log.d("OMT/Raw", "%02X→%02X %02X/%02X flags %02X seq %d [%s]".format(f.sender, f.receiver, f.cmdSet, f.cmdId, f.flags, f.seq, hex))
             }
             monitor.onFrame(f)
             buttons.onFrame(f)
@@ -388,6 +395,9 @@ class GimbalController(
             }
         }
         attitude = a
+        // Debug (logcat only, not the in-app log): every status push in full, to study what the gimbal does by itself.
+        android.util.Log.d("OMT/Stat", "cmd %+.1f/%+.1f yaw %.1f pitch %.1f roll %.1f mode %02X flags %02X b8 %s b20 %s raw %s".format(
+            lastYaw, lastPitch, a.yaw, a.pitch, a.roll, a.modeByte ?: 0, a.limitFlags ?: 0, a.panMotor, a.tiltMotor, p.take(24).toByteArray().toHex()))
         correctHeading(a)
         pushCount++
         val span = now - pushWindowStart
